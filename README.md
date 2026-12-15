@@ -9,62 +9,225 @@ one-click full-server backups that can be restored on a new or the same server.
 - Full backup from the dashboard or every night: databases, website files,
   server settings, users and the package list, in one `.tar.gz`
 - `restore.sh` inside every backup rebuilds the server
+- Username and password login
 
-| Folder | What |
+| Part | What | Port (127.0.0.1 only) |
+|---|---|---|
+| `backend/` | FastAPI + psutil, live data over SSE, history in SQLite | 8010 |
+| `frontend/` | Next.js dashboard | 3006 |
+| `deploy/` | PM2 file, Nginx snippet, backup and restore scripts | |
+
+## Run it on your computer (local)
+
+Needs Python 3.10+, Node 20+.
+
+**Terminal 1, backend:**
+
+```bash
+cd backend
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+cp .env.example .env
+sed -i 's/^COOKIE_SECURE=1/COOKIE_SECURE=0/' .env     # local is plain http
+.venv/bin/python auth.py set-login                    # choose username + password
+.venv/bin/uvicorn main:app --host 127.0.0.1 --port 8010
+```
+
+**Terminal 2, dashboard:**
+
+```bash
+cd frontend
+npm ci
+npm run dev
+```
+
+Open http://localhost:3006/ and log in.
+
+## Put it on a server
+
+Example: the dashboard at `https://dev.alletec.com/`, on a server that already
+has Nginx and an SSL certificate for that domain. Run everything as your
+normal user; `sudo` is written where it is needed.
+
+### Step 1. Tools and groups
+
+```bash
+sudo apt install -y python3-venv
+node -v                         # must be 20 or newer
+pm2 -v || npm install -g pm2
+
+sudo groupadd -f -r server-monitor               # only this group can read backups
+sudo gpasswd -a "$USER" adm                      # read Nginx logs
+sudo gpasswd -a "$USER" systemd-journal          # read the system journal
+sudo gpasswd -a "$USER" server-monitor           # see the backups
+```
+
+Log out and log in again (new SSH session), so the new groups apply.
+
+### Step 2. Code
+
+```bash
+sudo mkdir -p /opt/server-monitor
+sudo chown "$USER": /opt/server-monitor
+git clone <this repo> /opt/server-monitor        # or copy the folder there
+```
+
+Keep it out of `/var/www`: a site with a parent folder as its root could hand
+out `backend/.env`.
+
+### Step 3. Backend
+
+```bash
+cd /opt/server-monitor/backend
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+cp .env.example .env
+chmod 600 .env
+nano .env
+```
+
+In `.env` change at least:
+
+| Key | Value |
 |---|---|
-| `backend/` | FastAPI + psutil, live data over SSE, 7 days of history in SQLite (port 8010, localhost only) |
-| `frontend/` | Next.js + Tailwind + Recharts, served under `/server-monitor/` or at a domain root (port 3006, localhost only) |
-| `deploy/` | `setup.sh`, backup and restore scripts, Nginx, systemd and sudoers templates |
+| `DASHBOARD_URL` | `https://dev.alletec.com/` |
+| `SERVICES` | services on this server, e.g. `nginx,mysql,php8.2-fpm` |
+| `ADMIN_EMAIL` | your email |
+| `SMTP_HOST`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM` | company SMTP, or leave `SMTP_HOST` empty |
 
-## 1. Install
+Then set the login:
 
-Copy the project to the server (outside the web root is best, e.g. `/opt/server-monitor`), then:
+```bash
+.venv/bin/python auth.py set-login
+```
 
-    sudo ./deploy/setup.sh
+### Step 4. Build the dashboard
 
-It asks a few questions (each with a default), shows every file change as a diff,
-and writes nothing without a "y":
+```bash
+cd /opt/server-monitor/frontend
+npm ci
+npm run build
+```
 
-- the user that runs it, the server IP, the office/VPN IPs allowed in
-- the dashboard username and password (once)
-- admin email, allowed email domains, SMTP, optional Telegram/Slack/Teams
-- services and log files to watch
-- daily backup time, how many backups to keep, extra folders
+### Step 5. Start both with PM2
 
-Then open `https://<server-ip>/server-monitor/` from the office or the VPN. The
-certificate is self-signed, so the browser warns once.
+```bash
+cd /opt/server-monitor
+pm2 update                                   # PM2 picks up the groups from Step 1 (other apps restart once)
+pm2 start deploy/ecosystem.config.cjs
+pm2 save
+pm2 startup                                  # only if PM2 does not start on boot yet: run the line it prints
+```
 
-Run `sudo ./deploy/setup.sh` again any time to change settings, or
-`sudo ./deploy/setup.sh --dry-run` to see what it would change.
+Check:
 
-## 2. Access
+```bash
+pm2 ls                                                       # server-monitor-api and -web online
+curl -s http://127.0.0.1:8010/api/health                     # {"ok":true,...}
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3006/   # 200
+```
 
-One username and password, set once on the server. setup.sh asks for it; to
-set or change it by hand:
+### Step 6. Nginx
 
-    cd backend && .venv/bin/python auth.py set-login
+```bash
+sudo cp -r /etc/nginx /root/nginx-backup-$(date +%F)          # backup first
+sudo mkdir -p /etc/nginx/snippets
+sudo cp /opt/server-monitor/deploy/nginx/server-monitor-domain.conf /etc/nginx/snippets/
+sudo grep -rln 'dev.alletec.com' /etc/nginx/                  # the domain's config file
+```
+
+Open that file. In the `server { }` block with `listen 443 ssl`:
+
+- keep `listen`, `server_name` and the `ssl_...` lines
+- put `#` before the old `location` blocks (and `root`, `index`)
+- add one line:
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name dev.alletec.com;
+    ssl_certificate     ...;          # yours, unchanged
+    ssl_certificate_key ...;          # yours, unchanged
+
+    include /etc/nginx/snippets/server-monitor-domain.conf;
+}
+```
+
+```bash
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+If `nginx -t` fails, nothing changed yet: fix the file, or copy it back from
+`/root/nginx-backup-<date>`.
+
+**Behind Cloudflare (orange cloud)?** Nginx must see the visitor's IP, or one
+person's wrong passwords block everyone. If
+`sudo grep -rn real_ip_header /etc/nginx/` finds nothing, create
+`/etc/nginx/conf.d/cloudflare-realip.conf` with one `set_real_ip_from <range>;`
+per range from https://www.cloudflare.com/ips/ and the line
+`real_ip_header CF-Connecting-IP;`, then `nginx -t` and reload again.
+
+### Step 7. Open it
+
+`https://dev.alletec.com/` shows the login page. Log in, and the dashboard opens.
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' https://dev.alletec.com/api/stats   # 401 (login needed)
+```
+
+### Step 8 (optional). Backups
+
+```bash
+cd /opt/server-monitor
+sudo install -m 755 deploy/server-backup.sh /usr/local/sbin/server-backup
+sudo install -D -m 755 deploy/server-restore.sh /usr/local/share/server-monitor/server-restore.sh
+
+sudo mkdir -p /etc/server-monitor
+printf 'SM_USER=%q\nSM_GROUP=server-monitor\nSM_APP_DIR=/opt/server-monitor\n' "$USER" \
+  | sudo tee /etc/server-monitor/backup.conf
+
+# let the dashboard start a backup (exactly this command, nothing else)
+echo "\"$USER\" ALL=(root) NOPASSWD: /usr/local/sbin/server-backup --type manual" > /tmp/sm-sudoers
+sudo visudo -cf /tmp/sm-sudoers && sudo install -m 440 /tmp/sm-sudoers /etc/sudoers.d/server-monitor
+rm /tmp/sm-sudoers
+
+# every night at 02:00 (server time)
+sudo cp deploy/systemd/server-backup.service /etc/systemd/system/
+sed 's/__TIME__/02:00/' deploy/systemd/server-backup.timer | sudo tee /etc/systemd/system/server-backup.timer
+sudo systemctl daemon-reload
+sudo systemctl enable --now server-backup.timer
+
+# first backup now
+sudo /usr/local/sbin/server-backup --type manual
+```
+
+After that, the Backups panel in the dashboard lists it, and "Create backup" works.
+
+### Update later
+
+```bash
+cd /opt/server-monitor && git pull
+cd backend && .venv/bin/pip install -r requirements.txt
+cd ../frontend && npm ci && npm run build
+cd .. && pm2 restart deploy/ecosystem.config.cjs
+```
+
+## Login
+
+```bash
+cd /opt/server-monitor/backend && .venv/bin/python auth.py set-login
+```
+
+Use it to set, change or reset the username and password. Everybody is logged
+out; no restart needed.
 
 - The password is kept only as a scrypt hash in `backend/auth.json` (mode 600).
-- A login gives a session cookie for 12 hours (`SESSION_HOURS`): HttpOnly,
-  Secure, SameSite=Strict.
-- Every `/api` call needs it (HTTP 401 without), except `/api/health`.
+- A login lasts 12 hours (`SESSION_HOURS`). The cookie is HttpOnly, Secure, SameSite=Strict.
 - 5 wrong passwords from one IP block that IP for 15 minutes; 50 from all IPs
   together block every login for 15 minutes.
-- Changing the password logs everybody out. No restart needed.
-- `journalctl -u server-monitor | grep login` shows who logged in, or tried.
+- Who logged in, or tried: `pm2 logs server-monitor-api --lines 200 | grep login`.
 
-Two ways to open it:
-
-| URL | Extra protection | Setup |
-|---|---|---|
-| `https://<server-ip>/server-monitor/` | Nginx allows only the office / VPN IPs | `setup.sh`, or [docs/manual-setup.md](docs/manual-setup.md) Steps 0 to 13 |
-| `https://<domain>/` (own domain, at the root) | none besides the login: use a long password | [docs/manual-setup.md](docs/manual-setup.md), Way B |
-
-Nginx passes the visitor's address in `X-Real-IP` for the failed-login limit.
-Behind Cloudflare, set `real_ip_header CF-Connecting-IP` with Cloudflare's
-ranges only (Way B5), or every visitor looks like a Cloudflare server.
-
-## 3. Backups
+## Backups
 
 **From the dashboard:** Backups panel > Create backup > enter the email to notify
 (prefilled with the admin email) > Start. It runs in the
@@ -87,7 +250,8 @@ is finished and checked before any old one is deleted.
 
 **Skipped:** `node_modules`, `.next`, Magento `var/cache`, `var/page_cache`,
 `var/session`, `generated/code`, `generated/metadata`, user caches. `vendor` is
-kept so a restore needs no Composer or internet. Change the list with setup.sh.
+kept so a restore needs no Composer or internet. Change the list with
+`BACKUP_EXCLUDE` in `/etc/server-monitor/backup.conf`.
 
 **Not backed up** (the backup lists a warning when they run): Elasticsearch/OpenSearch
 indexes (rebuild them), Docker volumes, MongoDB.
@@ -105,7 +269,7 @@ How it is wired: the backend runs as a normal user. One sudoers rule
 `/usr/local/sbin/server-backup --type manual` as root, nothing else. The script
 reads its settings only from `/etc/server-monitor/backup.conf` (root owned).
 
-## 4. Restore
+## Restore
 
 On the new server (fresh Ubuntu/Debian, same version as the old one is easiest):
 
@@ -130,7 +294,7 @@ Node apps.
 for this reason), then change every password and update the OS and apps before
 pointing DNS or the tunnel to the new server.
 
-## 5. Alerts
+## Alerts
 
 | When | Rule |
 |---|---|
@@ -146,7 +310,7 @@ backup file.
 
 ## API
 
-All under `/server-monitor/api/` through Nginx (`/api/` on port 8010).
+Under `/api/` (port 8010, through Nginx).
 
 Every endpoint except login, logout and health needs the session cookie (401 without).
 
@@ -165,28 +329,22 @@ Every endpoint except login, logout and health needs the session cookie (401 wit
 | `GET /api/session` | `{"user", "expires"}`, or 401 when not logged in |
 | `GET /api/health` | Health check (no login needed) |
 
-## Development
-
-    cd backend && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-    cp .env.example .env    # set ACCESS_GUARD=0 and CORS_ORIGINS=http://localhost:3006
-    .venv/bin/uvicorn main:app --host 127.0.0.1 --port 8010
-
-    cd frontend && npm install
-    echo NEXT_PUBLIC_API_BASE=http://127.0.0.1:8010 > .env.local
-    npm run dev             # http://localhost:3006/server-monitor/
-
-Never set `ACCESS_GUARD=0` on a server.
-
 ## Troubleshooting
 
-- **403 from Nginx:** you are not on the VPN, or the office IP changed. Run setup.sh again.
-- **Login page keeps coming back:** the cookie is Secure, so open the site over https. For plain http in development set `COOKIE_SECURE=0`.
-- **"Too many failed logins":** wait 15 minutes, or restart the backend to clear the counter.
-- **Log panel empty for Nginx:** the service user needs group `adm` (set in the unit file).
-- **PM2 apps missing:** the service must run as the user that owns PM2, and its `PATH` must include `which pm2`.
-- **A service shows "unknown":** the unit name is wrong; check `systemctl list-units --type=service`.
-- **"Backup is not set up yet":** run setup.sh; check `/usr/local/sbin/server-backup` exists.
-- **Backup fails to start from the dashboard:** `sudo -l -U <user>` must list `server-backup --type manual`.
-- **Databases not in the backup:** root cannot log in to MySQL; create the read-only user setup.sh prints.
+- **Login page keeps coming back:** the cookie needs https. For local plain http, `COOKIE_SECURE=0` in `.env`.
+- **"Too many failed logins":** wait 15 minutes, or `pm2 restart server-monitor-api` to clear the counter.
+- **Dashboard empty, tiles show "-":** `pm2 logs server-monitor-api`; check `curl http://127.0.0.1:8010/api/health`.
+- **Nginx log panel empty:** your user needs group `adm`, then `pm2 update` (Step 1, Step 5).
+- **A service shows "unknown":** the name in `SERVICES` is wrong; check `systemctl list-units --type=service`.
+- **"Backup is not set up yet":** do Step 8; check `/usr/local/sbin/server-backup` exists.
+- **Backup does not start from the dashboard:** `sudo -l -U $USER` must list `server-backup --type manual`.
+- **Databases not in the backup:** `sudo mysql -e 'SELECT 1'` must work. If root needs a password, put a read-only MySQL user in `/etc/server-monitor/backup.my.cnf` (mode 600) and add `BACKUP_DB_CNF=/etc/server-monitor/backup.my.cnf` to `backup.conf`.
 - **Restore on a server without your domain login users:** users with uid above 60000 (AD/SSSD) are not recreated; create the service user first.
 - **Temp not available:** install `lm-sensors` and run `sudo sensors-detect`.
+
+## Other way: automatic install, IP only
+
+`sudo ./deploy/setup.sh` installs everything in one go for a different setup:
+`https://<server-ip>/server-monitor/`, open only to office / VPN IPs, with a
+self-signed certificate, the backend as a systemd service. Do not mix it with
+the steps above on the same server.

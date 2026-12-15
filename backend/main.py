@@ -528,7 +528,9 @@ if CORS_ORIGINS:
     )
 
 SSE_HEADERS = {
-    "Cache-Control": "no-cache",
+    # no-transform: gzip in a proxy (the Next.js dev server, a CDN) would hold
+    # the events back until its buffer fills, and the tiles would stay empty.
+    "Cache-Control": "no-cache, no-transform",
     "X-Accel-Buffering": "no",  # tells Nginx not to buffer the stream
 }
 

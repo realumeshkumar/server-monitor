@@ -193,7 +193,8 @@ if ! getent group "$SM_GROUP" >/dev/null; then
   (( DRY )) || groupadd --system "$SM_GROUP"
 fi
 if ! id -nG "$SM_USER" | tr ' ' '\n' | grep -qx "$SM_GROUP"; then
-  (( DRY )) || usermod -aG "$SM_GROUP" "$SM_USER"
+  # gpasswd, not usermod: usermod fails for domain (AD/SSSD) users
+  (( DRY )) || gpasswd -a "$SM_USER" "$SM_GROUP" >/dev/null
 fi
 USER_PATH="$(runuser -u "$SM_USER" -- bash -lc 'echo $PATH' 2>/dev/null || echo /usr/local/bin:/usr/bin:/bin)"
 for d in /usr/local/sbin /usr/sbin /sbin; do [[ ":$USER_PATH:" == *":$d:"* ]] || USER_PATH="$USER_PATH:$d"; done
@@ -467,8 +468,9 @@ if (( ! DRY )); then
   if yesno "Restart the backend now?" y; then systemctl restart server-monitor; fi
 
   if yesno "Build the dashboard (npm ci + npm run build) and (re)start it with PM2?" y; then
-    as_user bash -c "cd '$APP_DIR/frontend' && npm ci && npm run build"
-    as_user bash -c "cd '$APP_DIR/frontend' && (pm2 restart server-monitor-web 2>/dev/null || pm2 start npm --name server-monitor-web -- start) && pm2 save"
+    # setup.sh serves the dashboard under /server-monitor on the server IP
+    as_user bash -c "cd '$APP_DIR/frontend' && npm ci && NEXT_PUBLIC_BASE_PATH=/server-monitor npm run build"
+    as_user bash -c "cd '$APP_DIR/frontend' && pm2 delete server-monitor-web >/dev/null 2>&1; NEXT_PUBLIC_BASE_PATH=/server-monitor pm2 start npm --name server-monitor-web -- start && pm2 save"
   fi
 fi
 
