@@ -1,5 +1,6 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
+import { checkStillLoggedIn } from "./session";
 
 /**
  * Subscribe to a Server-Sent Events URL.
@@ -13,7 +14,11 @@ export function useEventSource(url, onMessage) {
   useEffect(() => {
     const es = new EventSource(url);
     es.onopen = () => setStatus("live");
-    es.onerror = () => setStatus("reconnecting");
+    es.onerror = () => {
+      setStatus("reconnecting");
+      // EventSource hides the status code; ask whether the login is gone.
+      checkStillLoggedIn();
+    };
     es.onmessage = (e) => {
       try {
         handler.current(JSON.parse(e.data));

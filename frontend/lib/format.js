@@ -1,6 +1,6 @@
 import { BASE_PATH } from "./basePath.mjs";
 
-// Production: /server-monitor, and Nginx sends /server-monitor/api/* to the backend.
+// Production: BASE_PATH + /api/..., which Nginx sends to the backend.
 // Development: set NEXT_PUBLIC_API_BASE=http://<server-ip>:8010 in .env.local.
 export const API = process.env.NEXT_PUBLIC_API_BASE || BASE_PATH;
 

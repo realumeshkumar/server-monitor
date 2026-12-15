@@ -1,6 +1,7 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { API, bytes, dateTime } from "../lib/format";
+import { POST_HEADERS, signalLoggedOut } from "../lib/session";
 import { Card } from "./Tile";
 
 const BUTTON = "rounded-lg border border-border px-3 py-1.5 text-xs font-medium hover:bg-surface-2 disabled:opacity-50";
@@ -14,7 +15,7 @@ export default function Backups() {
   const [email, setEmail] = useState("");
   const dialog = useRef(null);
 
-  // Prefill with the logged in user's email (or the admin's) each time it opens.
+  // Prefill with the admin's email each time it opens.
   function openDialog() {
     setEmail(data?.default_email ?? "");
     dialog.current?.showModal();
@@ -23,6 +24,7 @@ export default function Backups() {
   const load = useCallback(async () => {
     try {
       const r = await fetch(`${API}/api/backups`, { cache: "no-store" });
+      if (r.status === 401) return signalLoggedOut();
       if (!r.ok) throw new Error(`Server said ${r.status}`);
       setData(await r.json());
       setError("");
@@ -170,7 +172,7 @@ function CreateDialog({ dialogRef, data, email, setEmail, onStarted }) {
     try {
       const r = await fetch(`${API}/api/backups`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", "X-Requested-With": "server-monitor" },
+        headers: POST_HEADERS,
         body: JSON.stringify({ email }),
       });
       const body = await r.json().catch(() => ({}));

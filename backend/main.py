@@ -29,7 +29,8 @@ from fastapi.responses import FileResponse, StreamingResponse
 import backup
 import forecast
 import notify as notifier
-from access import AccessGuard
+from auth import LoginGuard
+from auth import router as auth_router
 
 load_dotenv(Path(__file__).with_name(".env"))
 
@@ -515,7 +516,8 @@ async def lifespan(_: FastAPI):
 app = FastAPI(title="Server Monitor", lifespan=lifespan)
 
 # Added first, so it runs after CORS: preflight requests still get answered.
-app.add_middleware(AccessGuard)
+app.add_middleware(LoginGuard)
+app.include_router(auth_router)
 
 if CORS_ORIGINS:
     app.add_middleware(
@@ -626,10 +628,6 @@ async def logs_stream(request: Request):
 # --------------------------------------------------------------------------
 def default_email(request: Request) -> str:
     """Who gets the "backup ready" mail when the user does not change it."""
-    user = getattr(request.state, "user", None) or {}
-    email = user.get("email")
-    if email and notifier.email_allowed(email):
-        return email
     admins = notifier.admin_emails()
     return admins[0] if admins else ""
 
@@ -693,4 +691,10 @@ async def backups_download(name: str):
     path = backup.resolve(name)
     if path is None:
         raise HTTPException(404, "Backup not found")
-    return FileResponse(path, media_type="application/gzip", filename=name)
+    # no-store: a CDN (Cloudflare caches .gz by default) must never keep a copy
+    return FileResponse(
+        path,
+        media_type="application/gzip",
+        filename=name,
+        headers={"Cache-Control": "private, no-store"},
+    )

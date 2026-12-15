@@ -2,7 +2,6 @@
 # Server Monitor setup. Safe to run again: it reads the current settings as defaults.
 #
 #   sudo ./deploy/setup.sh               install, or change settings
-#   sudo ./deploy/setup.sh add-domain    add a Cloudflare Access domain later
 #   sudo ./deploy/setup.sh --dry-run     show what would change, write nothing
 #
 # Every file change is shown as a diff and needs a "y" first.
@@ -16,11 +15,9 @@ CONF_DIR=/etc/server-monitor
 BACKUP_CONF="$CONF_DIR/backup.conf"
 SNIPPETS=/etc/nginx/snippets
 TS="$(date +%Y%m%d-%H%M%S)"
-CMD=install
 DRY=0
 for a in "$@"; do
   case "$a" in
-    add-domain) CMD=add-domain ;;
     --dry-run) DRY=1 ;;
     -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
     *) echo "Unknown argument: $a"; exit 2 ;;
@@ -160,59 +157,6 @@ nginx_test_or_rollback() {
 }
 
 # ---------------------------------------------------------------------------
-# add-domain
-# ---------------------------------------------------------------------------
-if [[ $CMD == add-domain ]]; then
-  [[ -f "$ENV_FILE" ]] || { echo "Run the normal setup first."; exit 1; }
-  title "Add a domain behind Cloudflare Access"
-  note "Before this: in Cloudflare Zero Trust, create an Access application for the"
-  note "domain and copy its 'Application Audience (AUD) Tag'."
-  prompt DOMAIN "Domain or subdomain (e.g. monitor.example.com)" ""
-  prompt CF_TEAM "Cloudflare team domain (e.g. myteam.cloudflareaccess.com)" "$(getenv CF_ACCESS_TEAM_DOMAIN)"
-  prompt CF_AUD "Access application AUD tag" "$(getenv CF_ACCESS_AUD)"
-  [[ -n "$DOMAIN" && -n "$CF_TEAM" && -n "$CF_AUD" ]] || { echo "All three are needed."; exit 1; }
-  [[ "$DOMAIN" =~ ^[A-Za-z0-9.-]+$ ]] || { echo "That does not look like a domain."; exit 1; }
-
-  NGINX_NEW=()
-  fill "$DEPLOY/nginx/server-monitor-domain.conf" "$TMP/domain.conf" "DOMAIN=$DOMAIN"
-  if [[ $(nginx_conf_dir) == sites ]]; then
-    target="/etc/nginx/sites-available/server-monitor-$DOMAIN"
-    install_file "$TMP/domain.conf" "$target" 0644 root root && NGINX_NEW+=("$target")
-    (( DRY )) || ln -sf "$target" "/etc/nginx/sites-enabled/server-monitor-$DOMAIN"
-  else
-    target="/etc/nginx/conf.d/server-monitor-$DOMAIN.conf"
-    install_file "$TMP/domain.conf" "$target" 0644 root root && NGINX_NEW+=("$target")
-  fi
-
-  cp "$ENV_FILE" "$TMP/env"
-  python3 - "$TMP/env" "$CF_TEAM" "$CF_AUD" <<'PY'
-import sys
-path, team, aud = sys.argv[1:]
-lines = open(path).read().splitlines()
-want = {"CF_ACCESS_TEAM_DOMAIN": team, "CF_ACCESS_AUD": aud}
-out, seen = [], set()
-for line in lines:
-    key = line.split("=", 1)[0]
-    if key in want:
-        out.append(f"{key}={want[key]}"); seen.add(key)
-    else:
-        out.append(line)
-out += [f"{k}={v}" for k, v in want.items() if k not in seen]
-open(path, "w").write("\n".join(out) + "\n")
-PY
-  install_file "$TMP/env" "$ENV_FILE" 0600 "$(stat -c %u "$APP_DIR")" "$(stat -c %g "$APP_DIR")" || true
-  nginx_test_or_rollback
-  if (( ! DRY )) && yesno "Restart the backend so it picks up the new settings?" y; then
-    systemctl restart server-monitor
-  fi
-  title "Next steps in Cloudflare"
-  note "1. Tunnel > Public hostname: $DOMAIN -> http://localhost:80 (or your Nginx address)"
-  note "2. Access > Applications: the policy should allow only your team's emails."
-  note "3. Open https://$DOMAIN/ : Cloudflare login first, then the dashboard."
-  exit 0
-fi
-
-# ---------------------------------------------------------------------------
 # Install / reconfigure
 # ---------------------------------------------------------------------------
 title "Server Monitor setup ($APP_DIR)"
@@ -230,8 +174,6 @@ missing=()
 command -v nginx >/dev/null || missing+=("nginx (apt install nginx)")
 command -v openssl >/dev/null || missing+=("openssl (apt install openssl)")
 python3 -c 'import ensurepip' 2>/dev/null || missing+=("python venv (apt install python3-venv)")
-command -v npm >/dev/null || missing+=("node + npm (Node 20 or newer)")
-command -v pm2 >/dev/null || missing+=("pm2 (npm install -g pm2)")
 if (( ${#missing[@]} )); then
   warn "Missing before setup can finish:"
   for m in "${missing[@]}"; do warn "  - $m"; done
@@ -255,6 +197,24 @@ if ! id -nG "$SM_USER" | tr ' ' '\n' | grep -qx "$SM_GROUP"; then
 fi
 USER_PATH="$(runuser -u "$SM_USER" -- bash -lc 'echo $PATH' 2>/dev/null || echo /usr/local/bin:/usr/bin:/bin)"
 for d in /usr/local/sbin /usr/sbin /sbin; do [[ ":$USER_PATH:" == *":$d:"* ]] || USER_PATH="$USER_PATH:$d"; done
+# Node is often installed per user with nvm. sudo resets PATH, so look in the
+# user's home too. Only the user's own commands get this PATH, never root's.
+SM_HOME="$(getent passwd "$SM_USER" | cut -d: -f6)"
+node_bin="$(ls -d "$SM_HOME"/.nvm/versions/node/*/bin 2>/dev/null | sort -V | tail -1 || true)"
+if [[ -n "$node_bin" && ":$USER_PATH:" != *":$node_bin:"* ]]; then USER_PATH="$node_bin:$USER_PATH"; fi
+as_user() { runuser -u "$SM_USER" -- env PATH="$USER_PATH" "$@"; }
+
+missing=()
+node_major="$(as_user node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
+(( node_major >= 20 )) || missing+=("node 20 or newer for user $SM_USER (found: ${node_major/#0/none})")
+as_user bash -c 'command -v npm' >/dev/null || missing+=("npm for user $SM_USER")
+as_user bash -c 'command -v pm2' >/dev/null || missing+=("pm2 for user $SM_USER (as that user: npm install -g pm2)")
+if (( ${#missing[@]} )); then
+  warn "Missing before setup can finish:"
+  for m in "${missing[@]}"; do warn "  - $m"; done
+  if (( DRY )); then note "Dry run continues anyway."; else exit 1; fi
+fi
+note "Node: $(as_user bash -c 'command -v node')"
 
 title "2. Access"
 def_ip="$(getenv DASHBOARD_URL | sed -nE 's#https?://([^/]+)/.*#\1#p')"
@@ -360,8 +320,9 @@ LOG_FILES=$(envq "$LOG_FILES")
 JOURNAL=1
 
 ACCESS_GUARD=1
-CF_ACCESS_TEAM_DOMAIN=$(envq "$(getenv CF_ACCESS_TEAM_DOMAIN)")
-CF_ACCESS_AUD=$(envq "$(getenv CF_ACCESS_AUD)")
+AUTH_FILE=$(envq "$(getenv AUTH_FILE || true)")
+SESSION_HOURS=$(envq "$(getenv SESSION_HOURS || true)")
+COOKIE_SECURE=1
 CORS_ORIGINS=
 DASHBOARD_URL=$(envq "https://$SERVER_IP/server-monitor/")
 
@@ -388,7 +349,7 @@ BACKUP_DIR=$(envq "$BACKUP_DIR")
 BACKUP_SCRIPT=/usr/local/sbin/server-backup
 EOF
 # Empty numeric settings fall back to the defaults in main.py.
-sed -i -E '/^(SAMPLE_INTERVAL|STORE_EVERY|RETENTION_DAYS|DB_PATH|CPU_ALERT|MEM_ALERT|DISK_ALERT|DISK_FULL_ALERT_DAYS|ALERT_COOLDOWN)=$/d' "$TMP/env"
+sed -i -E '/^(AUTH_FILE|SESSION_HOURS|SAMPLE_INTERVAL|STORE_EVERY|RETENTION_DAYS|DB_PATH|CPU_ALERT|MEM_ALERT|DISK_ALERT|DISK_FULL_ALERT_DAYS|ALERT_COOLDOWN)=$/d' "$TMP/env"
 install_file "$TMP/env" "$ENV_FILE" 0600 "$SM_UID" "$SM_GID" || true
 
 {
@@ -492,28 +453,35 @@ if (( ! DRY )); then
 
   if [[ ! -x "$APP_DIR/backend/.venv/bin/uvicorn" ]] || yesno "Install/update Python packages for the backend?" n; then
     note "Setting up the Python environment"
-    runuser -u "$SM_USER" -- python3 -m venv "$APP_DIR/backend/.venv"
-    runuser -u "$SM_USER" -- "$APP_DIR/backend/.venv/bin/pip" install -q -r "$APP_DIR/backend/requirements.txt"
+    as_user python3 -m venv "$APP_DIR/backend/.venv"
+    as_user "$APP_DIR/backend/.venv/bin/pip" install -q -r "$APP_DIR/backend/requirements.txt"
+  fi
+  auth_path="$(getenv AUTH_FILE)"; auth_path="${auth_path:-auth.json}"
+  [[ "$auth_path" == /* ]] || auth_path="$APP_DIR/backend/$auth_path"
+  if [[ ! -f "$auth_path" ]] || yesno "Change the dashboard username / password?" n; then
+    note "Dashboard login (asked once, kept as a hash in backend/auth.json)"
+    ( cd "$APP_DIR/backend" && as_user "$APP_DIR/backend/.venv/bin/python" auth.py set-login < /dev/tty ) \
+      || warn "Login not saved. Later: cd $APP_DIR/backend && .venv/bin/python auth.py set-login"
   fi
   systemctl enable server-monitor >/dev/null
   if yesno "Restart the backend now?" y; then systemctl restart server-monitor; fi
 
   if yesno "Build the dashboard (npm ci + npm run build) and (re)start it with PM2?" y; then
-    runuser -u "$SM_USER" -- bash -lc "cd '$APP_DIR/frontend' && npm ci && npm run build"
-    runuser -u "$SM_USER" -- bash -lc "cd '$APP_DIR/frontend' && (pm2 restart server-monitor-web 2>/dev/null || pm2 start npm --name server-monitor-web -- start) && pm2 save"
+    as_user bash -c "cd '$APP_DIR/frontend' && npm ci && npm run build"
+    as_user bash -c "cd '$APP_DIR/frontend' && (pm2 restart server-monitor-web 2>/dev/null || pm2 start npm --name server-monitor-web -- start) && pm2 save"
   fi
 fi
 
 # ---------------------------------------------------------------------------
 title "Done"
 # ---------------------------------------------------------------------------
-note "Dashboard: https://$SERVER_IP/server-monitor/   (from the office / VPN only)"
+note "Dashboard: https://$SERVER_IP/server-monitor/   (office / VPN only, then the login)"
 note "The browser warns once about the self-signed certificate: choose 'Proceed'."
 echo
-note "Firewall: allow HTTPS only from the office/VPN IPs (and Cloudflare, if you use it):"
+note "Firewall: allow HTTPS only from the office/VPN IPs:"
 for ip in "${ips[@]}"; do note "  sudo ufw allow from $(echo "$ip" | xargs) to any port 443 proto tcp"; done
 echo
 note "Test a backup now:    sudo /usr/local/sbin/server-backup --type manual"
-note "Add a domain later:   sudo $0 add-domain"
+note "Change the login:     cd $APP_DIR/backend && .venv/bin/python auth.py set-login"
 (( ${#CHANGED[@]} )) && { echo; note "Files changed:"; printf '     %s\n' "${CHANGED[@]}"; }
 exit 0

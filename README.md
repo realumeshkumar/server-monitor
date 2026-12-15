@@ -13,7 +13,7 @@ one-click full-server backups that can be restored on a new or the same server.
 | Folder | What |
 |---|---|
 | `backend/` | FastAPI + psutil, live data over SSE, 7 days of history in SQLite (port 8010, localhost only) |
-| `frontend/` | Next.js + Tailwind + Recharts, served under `/server-monitor/` (port 3006, localhost only) |
+| `frontend/` | Next.js + Tailwind + Recharts, served under `/server-monitor/` or at a domain root (port 3006, localhost only) |
 | `deploy/` | `setup.sh`, backup and restore scripts, Nginx, systemd and sudoers templates |
 
 ## 1. Install
@@ -26,6 +26,7 @@ It asks a few questions (each with a default), shows every file change as a diff
 and writes nothing without a "y":
 
 - the user that runs it, the server IP, the office/VPN IPs allowed in
+- the dashboard username and password (once)
 - admin email, allowed email domains, SMTP, optional Telegram/Slack/Teams
 - services and log files to watch
 - daily backup time, how many backups to keep, extra folders
@@ -38,27 +39,35 @@ Run `sudo ./deploy/setup.sh` again any time to change settings, or
 
 ## 2. Access
 
-There is no login page. Two doors, and the backend refuses anything else (HTTP 403):
+One username and password, set once on the server. setup.sh asks for it; to
+set or change it by hand:
 
-| Door | Who | How it is checked |
+    cd backend && .venv/bin/python auth.py set-login
+
+- The password is kept only as a scrypt hash in `backend/auth.json` (mode 600).
+- A login gives a session cookie for 12 hours (`SESSION_HOURS`): HttpOnly,
+  Secure, SameSite=Strict.
+- Every `/api` call needs it (HTTP 401 without), except `/api/health`.
+- 5 wrong passwords from one IP block that IP for 15 minutes; 50 from all IPs
+  together block every login for 15 minutes.
+- Changing the password logs everybody out. No restart needed.
+- `journalctl -u server-monitor | grep login` shows who logged in, or tried.
+
+Two ways to open it:
+
+| URL | Extra protection | Setup |
 |---|---|---|
-| `https://<server-ip>/server-monitor/` | Office / VPN | Nginx allows only the office IPs (real connection address) and marks the request; the firewall should allow 443 only from those IPs |
-| `https://<domain>/server-monitor/` (optional) | Anyone who passes Cloudflare Access | The backend verifies the signed Cloudflare Access token, so a request routed through someone else's Cloudflare account is refused |
+| `https://<server-ip>/server-monitor/` | Nginx allows only the office / VPN IPs | `setup.sh`, or [docs/manual-setup.md](docs/manual-setup.md) Steps 0 to 13 |
+| `https://<domain>/` (own domain, at the root) | none besides the login: use a long password | [docs/manual-setup.md](docs/manual-setup.md), Way B |
 
-Add the domain door later:
-
-    sudo ./deploy/setup.sh add-domain
-
-It asks for the domain, the Cloudflare team domain and the Access application
-AUD tag, writes the Nginx server block and updates `backend/.env`.
-
-Allowing "Cloudflare IPs" in the firewall is not enough on its own: anyone can
-send traffic through Cloudflare. The token check is what keeps them out.
+Nginx passes the visitor's address in `X-Real-IP` for the failed-login limit.
+Behind Cloudflare, set `real_ip_header CF-Connecting-IP` with Cloudflare's
+ranges only (Way B5), or every visitor looks like a Cloudflare server.
 
 ## 3. Backups
 
 **From the dashboard:** Backups panel > Create backup > enter the email to notify
-(prefilled with your login email or the admin email) > Start. It runs in the
+(prefilled with the admin email) > Start. It runs in the
 background; the email arrives when it is done. Download from the list.
 
 **Every night:** `server-backup.timer` runs at the chosen time (server time) and
@@ -139,6 +148,8 @@ backup file.
 
 All under `/server-monitor/api/` through Nginx (`/api/` on port 8010).
 
+Every endpoint except login, logout and health needs the session cookie (401 without).
+
 | Endpoint | What it returns |
 |---|---|
 | `GET /api/stats` | Latest snapshot, with `forecast` |
@@ -149,7 +160,10 @@ All under `/server-monitor/api/` through Nginx (`/api/` on port 8010).
 | `GET /api/backups` | Backups, the running job, default email |
 | `POST /api/backups` | Start a backup. Body `{"email": "..."}`, header `X-Requested-With: server-monitor` |
 | `GET /api/backups/<name>` | Download a backup |
-| `GET /api/health` | Health check (no access check) |
+| `POST /api/login` | Body `{"username", "password"}`, header `X-Requested-With: server-monitor`. Sets the session cookie |
+| `POST /api/logout` | Clears the session cookie (same header) |
+| `GET /api/session` | `{"user", "expires"}`, or 401 when not logged in |
+| `GET /api/health` | Health check (no login needed) |
 
 ## Development
 
@@ -165,7 +179,9 @@ Never set `ACCESS_GUARD=0` on a server.
 
 ## Troubleshooting
 
-- **403 on every request:** you are not on the VPN, or the office IP changed. Run setup.sh again.
+- **403 from Nginx:** you are not on the VPN, or the office IP changed. Run setup.sh again.
+- **Login page keeps coming back:** the cookie is Secure, so open the site over https. For plain http in development set `COOKIE_SECURE=0`.
+- **"Too many failed logins":** wait 15 minutes, or restart the backend to clear the counter.
 - **Log panel empty for Nginx:** the service user needs group `adm` (set in the unit file).
 - **PM2 apps missing:** the service must run as the user that owns PM2, and its `PATH` must include `which pm2`.
 - **A service shows "unknown":** the unit name is wrong; check `systemctl list-units --type=service`.

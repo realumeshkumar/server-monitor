@@ -1,11 +1,13 @@
 "use client";
 import { useEffect, useState } from "react";
 import Backups from "../components/Backups";
+import Login from "../components/Login";
 import Logs from "../components/Logs";
 import { Processes, Services } from "../components/Panels";
 import { Tile } from "../components/Tile";
 import UsageChart from "../components/UsageChart";
 import { API, bytes, duration, eta } from "../lib/format";
+import { getSession, LOGGED_OUT, logout } from "../lib/session";
 import { useEventSource } from "../lib/useEventSource";
 
 const LIVE_POINTS = 150; // about 5 minutes at one sample every 2 seconds
@@ -31,7 +33,55 @@ const CONNECTION = {
   reconnecting: { text: "Reconnecting", tone: "text-warn" },
 };
 
-export default function Dashboard() {
+// Login first: the dashboard mounts (and opens its live streams) only with a session.
+export default function Page() {
+  const [session, setSession] = useState(undefined); // undefined = checking, null = logged out
+  const [notice, setNotice] = useState("");
+
+  useEffect(() => {
+    let alive = true;
+    getSession()
+      .then((s) => alive && setSession(s))
+      .catch((e) => {
+        if (!alive) return;
+        setNotice(`Cannot reach the server: ${e.message}`);
+        setSession(null);
+      });
+    const onLost = () => {
+      setNotice("Your login ended. Please log in again.");
+      setSession(null);
+    };
+    window.addEventListener(LOGGED_OUT, onLost);
+    return () => {
+      alive = false;
+      window.removeEventListener(LOGGED_OUT, onLost);
+    };
+  }, []);
+
+  async function onLogout() {
+    await logout();
+    setNotice("");
+    setSession(null);
+  }
+
+  if (session === undefined) {
+    return <main className="p-6 text-sm text-muted">Loading</main>;
+  }
+  if (session === null) {
+    return (
+      <Login
+        notice={notice}
+        onLogin={(s) => {
+          setNotice("");
+          setSession(s);
+        }}
+      />
+    );
+  }
+  return <Dashboard user={session.user} onLogout={onLogout} />;
+}
+
+function Dashboard({ user, onLogout }) {
   const [stats, setStats] = useState(null);
   const [live, setLive] = useState([]);
 
@@ -63,10 +113,19 @@ export default function Dashboard() {
             {stats ? `Up ${duration(stats.uptime)} · ${stats.cpu.count} cores · ${bytes(stats.mem.total)} RAM` : "Waiting for the first reading"}
           </p>
         </div>
-        <span className={`inline-flex items-center gap-2 text-sm font-medium ${conn.tone}`} role="status">
-          <span className={`h-2 w-2 rounded-full bg-current ${status === "live" ? "animate-pulse" : ""}`} aria-hidden />
-          {conn.text}
-        </span>
+        <div className="flex items-center gap-4">
+          <span className={`inline-flex items-center gap-2 text-sm font-medium ${conn.tone}`} role="status">
+            <span className={`h-2 w-2 rounded-full bg-current ${status === "live" ? "animate-pulse" : ""}`} aria-hidden />
+            {conn.text}
+          </span>
+          <span className="text-sm text-muted">{user}</span>
+          <button
+            onClick={onLogout}
+            className="rounded-lg border border-border px-3 py-1.5 text-xs font-medium hover:bg-surface-2"
+          >
+            Log out
+          </button>
+        </div>
       </header>
 
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-5">
