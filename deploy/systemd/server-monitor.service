@@ -1,0 +1,23 @@
+# /etc/systemd/system/server-monitor.service
+# setup.sh fills in __UID__, __GID__, __APP_DIR__ and __PATH__.
+# Numeric ids are used because domain user names (with @ or spaces) upset systemd.
+[Unit]
+Description=Server Monitor backend (FastAPI)
+After=network.target
+
+[Service]
+User=__UID__
+Group=__GID__
+# adm = read /var/log/nginx, systemd-journal = read journalctl,
+# server-monitor = read the backups (and nobody else can)
+SupplementaryGroups=adm systemd-journal server-monitor
+WorkingDirectory=__APP_DIR__/backend
+# PATH must include the folders of `pm2` and `sudo`
+Environment=PATH=__PATH__
+ExecStart=__APP_DIR__/backend/.venv/bin/uvicorn main:app --host 127.0.0.1 --port 8010
+Restart=always
+RestartSec=3
+# No NoNewPrivileges here: the backend uses sudo to start a manual backup.
+
+[Install]
+WantedBy=multi-user.target

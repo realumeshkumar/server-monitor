@@ -18,8 +18,11 @@ export function Card({ title, right, children, className = "" }) {
   );
 }
 
-/** One headline number with an optional usage bar. */
-export function Tile({ label, value, unit, percent, level: forced, lines = [] }) {
+/**
+ * One headline number with an optional usage bar.
+ * `hint` is the early warning line: { text, level: "normal" | "warn" | "danger" }.
+ */
+export function Tile({ label, value, unit, percent, level: forced, lines = [], hint }) {
   // `level` lets a tile without a percentage (the error count) set its own colour.
   const level = forced ?? (percent == null ? "normal" : severity(percent));
   return (
@@ -55,6 +58,11 @@ export function Tile({ label, value, unit, percent, level: forced, lines = [] })
         {lines.map((line) => (
           <div key={line}>{line}</div>
         ))}
+        {hint?.text && (
+          <div className={`font-medium ${TEXT[hint.level] ?? "text-fg/80"}`} title="Based on the recent trend">
+            {hint.text}
+          </div>
+        )}
       </div>
     </div>
   );

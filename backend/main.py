@@ -1,8 +1,9 @@
 """Server Monitor backend.
 
 FastAPI + psutil. Pushes live metrics and log lines to the browser over
-Server-Sent Events (SSE), keeps a short history in SQLite, and can send
-Telegram alerts.
+Server-Sent Events (SSE), keeps a short history in SQLite, warns before a
+limit is reached, sends alerts (email, Telegram, Slack, Teams) and runs
+full-server backups.
 
 Run:  uvicorn main:app --host 127.0.0.1 --port 8010
 """
@@ -19,12 +20,16 @@ from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-import httpx
 import psutil
 from dotenv import load_dotenv
-from fastapi import FastAPI, Query, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
+
+import backup
+import forecast
+import notify as notifier
+from access import AccessGuard
 
 load_dotenv(Path(__file__).with_name(".env"))
 
@@ -54,12 +59,14 @@ LOG_FILES = dict(
     if "=" in item
 )
 
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
-TELEGRAM_CHAT = os.getenv("TELEGRAM_CHAT_ID", "")
 CPU_ALERT = float(os.getenv("CPU_ALERT", "90"))
 MEM_ALERT = float(os.getenv("MEM_ALERT", "90"))
 DISK_ALERT = float(os.getenv("DISK_ALERT", "90"))
 ALERT_COOLDOWN = int(os.getenv("ALERT_COOLDOWN", "900"))
+# Warn when the disk will be full in fewer than this many days (0 = off)
+DISK_FULL_ALERT_DAYS = float(os.getenv("DISK_FULL_ALERT_DAYS", "3"))
+# Link put in emails, e.g. https://10.0.0.5/server-monitor/
+DASHBOARD_URL = os.getenv("DASHBOARD_URL", "")
 
 LOG_BUFFER = 300  # lines kept in memory for new viewers
 LOG_BACKFILL = 40  # lines read from the end of each file at startup
@@ -79,6 +86,7 @@ class State:
     error_times: deque = deque(maxlen=5000)
     alerted: dict = {}
     cpu_high_since: float | None = None
+    forecast: dict = {}
     db: sqlite3.Connection | None = None
 
 
@@ -230,14 +238,13 @@ def errors_last_5m() -> int:
 
 async def sampler() -> None:
     psutil.cpu_percent(percpu=True)  # first call only primes the counters
-    last_store = last_purge = 0.0
+    last_store = last_purge = last_forecast = 0.0
     while True:
         started = time.monotonic()
         try:
             snap = await asyncio.to_thread(collect)
             snap["errors_5m"] = errors_last_5m()
             snap["services"] = state.services
-            state.latest = snap
             now = time.time()
             if now - last_store >= STORE_EVERY:
                 db_store(snap)
@@ -245,6 +252,13 @@ async def sampler() -> None:
             if now - last_purge >= 3600:
                 db_purge()
                 last_purge = now
+            if now - last_forecast >= 60:
+                # A few small indexed queries: cheap enough to run inline.
+                limits = {"disk": DISK_ALERT, "mem": MEM_ALERT, "cpu": CPU_ALERT}
+                state.forecast = forecast.compute(state.db, now, limits)
+                last_forecast = now
+            snap["forecast"] = state.forecast
+            state.latest = snap
             await check_alerts(snap)
         except Exception as exc:  # keep the loop alive whatever happens
             print(f"[sampler] {exc!r}")
@@ -438,21 +452,22 @@ async def tail_journal() -> None:
 # --------------------------------------------------------------------------
 # Alerts
 # --------------------------------------------------------------------------
+_send_tasks: set[asyncio.Task] = set()
+
+
+def send_later(subject: str, text: str, to: list[str] | None = None) -> None:
+    """Send in the background: a slow SMTP server must not stall the sampler."""
+    task = asyncio.create_task(notifier.send(subject, text, to))
+    _send_tasks.add(task)
+    task.add_done_callback(_send_tasks.discard)
+
+
 async def notify(key: str, text: str) -> None:
-    if not (TELEGRAM_TOKEN and TELEGRAM_CHAT):
-        return
     now = time.time()
     if now - state.alerted.get(key, 0) < ALERT_COOLDOWN:
         return
     state.alerted[key] = now
-    try:
-        async with httpx.AsyncClient(timeout=10) as client:
-            await client.post(
-                f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
-                json={"chat_id": TELEGRAM_CHAT, "text": f"[{HOSTNAME}] {text}"},
-            )
-    except httpx.HTTPError as exc:
-        print(f"[alert] {exc!r}")
+    send_later(f"[{HOSTNAME}] Alert", text)
 
 
 async def check_alerts(s: dict) -> None:
@@ -469,6 +484,16 @@ async def check_alerts(s: dict) -> None:
     for d in s["disks"]:
         if d["percent"] >= DISK_ALERT:
             await notify(f"disk:{d['mount']}", f"Disk {d['mount']} at {d['percent']}%")
+
+    # Early warning: the disk is still fine but is filling up fast.
+    disk_eta = (s.get("forecast") or {}).get("disk", {}).get("eta")
+    if DISK_FULL_ALERT_DAYS and disk_eta and disk_eta < DISK_FULL_ALERT_DAYS * 86400:
+        days = disk_eta / 86400
+        mount = s["disks"][0]["mount"] if s["disks"] else "/"
+        await notify(
+            "disk-forecast",
+            f"Disk {mount} will reach {DISK_ALERT:g}% in about {days:.1f} days at the current rate",
+        )
 
 
 # --------------------------------------------------------------------------
@@ -489,9 +514,15 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(title="Server Monitor", lifespan=lifespan)
 
+# Added first, so it runs after CORS: preflight requests still get answered.
+app.add_middleware(AccessGuard)
+
 if CORS_ORIGINS:
     app.add_middleware(
-        CORSMiddleware, allow_origins=CORS_ORIGINS, allow_methods=["GET"], allow_headers=["*"]
+        CORSMiddleware,
+        allow_origins=CORS_ORIGINS,
+        allow_methods=["GET", "POST"],
+        allow_headers=["*"],
     )
 
 SSE_HEADERS = {
@@ -588,3 +619,78 @@ async def logs_stream(request: Request):
             state.log_subscribers.discard(queue)
 
     return StreamingResponse(gen(), media_type="text/event-stream", headers=SSE_HEADERS)
+
+
+# --------------------------------------------------------------------------
+# Backups
+# --------------------------------------------------------------------------
+def default_email(request: Request) -> str:
+    """Who gets the "backup ready" mail when the user does not change it."""
+    user = getattr(request.state, "user", None) or {}
+    email = user.get("email")
+    if email and notifier.email_allowed(email):
+        return email
+    admins = notifier.admin_emails()
+    return admins[0] if admins else ""
+
+
+@app.get("/api/backups")
+async def backups_list(request: Request):
+    return {
+        "configured": backup.configured(),
+        "archives": backup.list_archives(),
+        "job": backup.status(),
+        "default_email": default_email(request),
+        "allowed_domains": notifier.allowed_domains(),
+        "email_enabled": bool(os.getenv("SMTP_HOST")),
+    }
+
+
+async def backup_finished(job: backup.Job) -> None:
+    """Tell the requester (and the admins) how the manual backup went."""
+    to = [a for a in [job.email, *notifier.admin_emails()] if a]
+    to = list(dict.fromkeys(to))  # drop duplicates, keep order
+    took = int((job.finished or 0) - (job.started or 0))
+    if job.ok and job.result:
+        size_gb = job.result["size"] / 1024**3
+        text = (
+            f"Backup {job.result['name']} is ready ({size_gb:.2f} GB, took {took // 60} min).\n"
+            f"SHA-256: {job.result['sha256']}\n"
+        )
+        if job.warnings:
+            text += "\nWarnings:\n" + "\n".join(f"- {w}" for w in job.warnings[:20]) + "\n"
+        text += f"\nDownload it from the dashboard: {DASHBOARD_URL or '(set DASHBOARD_URL)'}"
+        await notifier.send(f"[{HOSTNAME}] Backup ready", text, to)
+    else:
+        tail = "\n".join(list(job.log)[-15:])
+        text = f"Backup failed: {job.error or 'unknown error'}\n\nLast lines:\n{tail}"
+        await notifier.send(f"[{HOSTNAME}] Backup FAILED", text, to)
+
+
+@app.post("/api/backups")
+async def backups_create(request: Request):
+    # A custom header cannot be sent by a plain form on another site, so this
+    # blocks cross-site requests that would ride on the user's login cookie.
+    if request.headers.get("x-requested-with") != "server-monitor":
+        raise HTTPException(403, "Missing X-Requested-With header")
+    try:
+        body = await request.json()
+    except ValueError:
+        body = {}
+    email = str(body.get("email") or "").strip() or default_email(request)
+    if email and not notifier.email_allowed(email):
+        domains = ", ".join(notifier.allowed_domains()) or "any"
+        raise HTTPException(400, f"Email not allowed. Allowed domains: {domains}")
+    try:
+        await backup.start(email or None, backup_finished)
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return {"started": True, "email": email}
+
+
+@app.get("/api/backups/{name}")
+async def backups_download(name: str):
+    path = backup.resolve(name)
+    if path is None:
+        raise HTTPException(404, "Backup not found")
+    return FileResponse(path, media_type="application/gzip", filename=name)

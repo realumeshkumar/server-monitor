@@ -1,0 +1,11 @@
+# /etc/systemd/system/server-backup.timer. setup.sh fills in __TIME__ (HH:MM, server time).
+[Unit]
+Description=Daily Server Monitor backup
+
+[Timer]
+OnCalendar=*-*-* __TIME__:00
+# If the server was off at that time, run once it is back.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

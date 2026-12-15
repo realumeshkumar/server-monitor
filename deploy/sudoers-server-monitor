@@ -1,0 +1,3 @@
+# /etc/sudoers.d/server-monitor (mode 0440). setup.sh fills in __USER__.
+# Lets the dashboard start a manual backup, with exactly these arguments, and nothing else.
+"__USER__" ALL=(root) NOPASSWD: /usr/local/sbin/server-backup --type manual
