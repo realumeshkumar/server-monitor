@@ -1,13 +1,29 @@
 "use client";
 import { useEffect, useState } from "react";
+import Backups from "../components/Backups";
 import Logs from "../components/Logs";
 import { Processes, Services } from "../components/Panels";
 import { Tile } from "../components/Tile";
 import UsageChart from "../components/UsageChart";
-import { API, bytes, duration } from "../lib/format";
+import { API, bytes, duration, eta } from "../lib/format";
 import { useEventSource } from "../lib/useEventSource";
 
 const LIVE_POINTS = 150; // about 5 minutes at one sample every 2 seconds
+
+// Early warning line under a tile, from the backend's trend forecast.
+function trendHint(f, longRange) {
+  if (!f) return null;
+  if (f.eta != null) {
+    const soon = f.eta < (longRange ? 3 * 86400 : 15 * 60);
+    return { text: `Reaches ${f.limit}% ${eta(f.eta)}`, level: soon ? "danger" : "warn" };
+  }
+  if (longRange && f.rate_per_hour != null) {
+    const perDay = f.rate_per_hour * 24;
+    if (perDay > 0.05) return { text: `Growing ${perDay.toFixed(1)}% a day`, level: "normal" };
+    return { text: "Stable", level: "normal" };
+  }
+  return null;
+}
 
 const CONNECTION = {
   live: { text: "Live", tone: "text-ok" },
@@ -36,6 +52,7 @@ export default function Dashboard() {
 
   const conn = CONNECTION[status];
   const disk = stats?.disks?.[0];
+  const fc = stats?.forecast ?? {};
 
   return (
     <main className="mx-auto max-w-7xl space-y-4 p-4 sm:p-6">
@@ -58,6 +75,7 @@ export default function Dashboard() {
           value={stats ? stats.cpu.percent.toFixed(1) : "-"}
           unit="%"
           percent={stats?.cpu.percent}
+          hint={trendHint(fc.cpu, false)}
           lines={
             stats
               ? [
@@ -72,6 +90,7 @@ export default function Dashboard() {
           value={stats ? stats.mem.percent.toFixed(1) : "-"}
           unit="%"
           percent={stats?.mem.percent}
+          hint={trendHint(fc.mem, false)}
           lines={
             stats
               ? [
@@ -86,6 +105,7 @@ export default function Dashboard() {
           value={disk ? disk.percent.toFixed(1) : "-"}
           unit="%"
           percent={disk?.percent}
+          hint={trendHint(fc.disk, true)}
           lines={[
             ...(disk ? [`${bytes(disk.used)} of ${bytes(disk.total)}`] : []),
             ...(stats?.disks ?? []).slice(1).map((d) => `${d.mount} ${d.percent}% of ${bytes(d.total)}`),
@@ -113,6 +133,8 @@ export default function Dashboard() {
         <Services services={stats?.services} />
         <Processes top={stats?.top} total={stats?.process_count} />
       </div>
+
+      <Backups />
 
       <Logs />
     </main>

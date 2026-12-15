@@ -1,0 +1,12 @@
+# /etc/systemd/system/server-backup.service, started by server-backup.timer
+[Unit]
+Description=Server Monitor daily full backup
+After=network-online.target mysql.service mariadb.service postgresql.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/server-backup --type daily --notify
+# Stay out of the live site's way
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=6h
