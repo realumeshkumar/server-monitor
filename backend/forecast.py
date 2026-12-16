@@ -11,7 +11,9 @@ import sqlite3
 # How much history each metric looks at, and the shortest span worth trusting.
 WINDOWS = {
     # metric: (look back seconds, bucket seconds, min span seconds, max eta seconds)
-    "disk": (7 * 86400, 600, 6 * 3600, 365 * 86400),
+    # Disk: a full day at least, so one backup (several GB for an hour) does not
+    # look like a trend on a fresh install.
+    "disk": (7 * 86400, 600, 24 * 3600, 365 * 86400),
     "mem": (30 * 60, 30, 10 * 60, 6 * 3600),
     "cpu": (30 * 60, 30, 10 * 60, 6 * 3600),
 }

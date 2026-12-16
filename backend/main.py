@@ -64,6 +64,10 @@ CPU_ALERT = float(os.getenv("CPU_ALERT", "90"))
 MEM_ALERT = float(os.getenv("MEM_ALERT", "90"))
 DISK_ALERT = float(os.getenv("DISK_ALERT", "90"))
 ALERT_COOLDOWN = int(os.getenv("ALERT_COOLDOWN", "900"))
+# "Disk full in N days" is slow news: repeat it at most this often (default 12 h).
+FORECAST_ALERT_COOLDOWN = int(os.getenv("FORECAST_ALERT_COOLDOWN", "43200"))
+# ...and only after the forecast has said so for this long (default 1 h).
+FORECAST_ALERT_AFTER = int(os.getenv("FORECAST_ALERT_AFTER", "3600"))
 # Warn when the disk will be full in fewer than this many days (0 = off)
 DISK_FULL_ALERT_DAYS = float(os.getenv("DISK_FULL_ALERT_DAYS", "3"))
 # Link put in emails, e.g. https://10.0.0.5/server-monitor/
@@ -87,6 +91,7 @@ class State:
     error_times: deque = deque(maxlen=5000)
     alerted: dict = {}
     cpu_high_since: float | None = None
+    disk_soon_since: float | None = None
     forecast: dict = {}
     db: sqlite3.Connection | None = None
 
@@ -463,9 +468,9 @@ def send_later(subject: str, text: str, to: list[str] | None = None) -> None:
     task.add_done_callback(_send_tasks.discard)
 
 
-async def notify(key: str, text: str) -> None:
+async def notify(key: str, text: str, cooldown: int = ALERT_COOLDOWN) -> None:
     now = time.time()
-    if now - state.alerted.get(key, 0) < ALERT_COOLDOWN:
+    if now - state.alerted.get(key, 0) < cooldown:
         return
     state.alerted[key] = now
     send_later(f"[{HOSTNAME}] Alert", text)
@@ -486,15 +491,26 @@ async def check_alerts(s: dict) -> None:
         if d["percent"] >= DISK_ALERT:
             await notify(f"disk:{d['mount']}", f"Disk {d['mount']} at {d['percent']}%")
 
-    # Early warning: the disk is still fine but is filling up fast.
-    disk_eta = (s.get("forecast") or {}).get("disk", {}).get("eta")
-    if DISK_FULL_ALERT_DAYS and disk_eta and disk_eta < DISK_FULL_ALERT_DAYS * 86400:
-        days = disk_eta / 86400
-        mount = s["disks"][0]["mount"] if s["disks"] else "/"
-        await notify(
-            "disk-forecast",
-            f"Disk {mount} will reach {DISK_ALERT:g}% in about {days:.1f} days at the current rate",
-        )
+    # Early warning: the disk is still fine but is filling up fast. A backup
+    # writes several GB for a while, so skip it while one runs, and wait until
+    # the forecast has said "soon" for FORECAST_ALERT_AFTER seconds.
+    fc = (s.get("forecast") or {}).get("disk", {})
+    disk_eta = fc.get("eta")
+    soon = bool(DISK_FULL_ALERT_DAYS and disk_eta and disk_eta < DISK_FULL_ALERT_DAYS * 86400)
+    if not soon or backup.status().get("running"):
+        state.disk_soon_since = None
+        return
+    state.disk_soon_since = state.disk_soon_since or s["ts"]
+    if s["ts"] - state.disk_soon_since < FORECAST_ALERT_AFTER:
+        return
+    disk = s["disks"][0] if s["disks"] else {"mount": "/", "percent": 0}
+    per_day = (fc.get("rate_per_hour") or 0) * 24
+    await notify(
+        "disk-forecast",
+        f"Disk {disk['mount']} is at {disk['percent']}% and grows about {per_day:.1f}% a day. "
+        f"At this rate it reaches {DISK_ALERT:g}% in about {disk_eta / 86400:.1f} days.",
+        cooldown=FORECAST_ALERT_COOLDOWN,
+    )
 
 
 # --------------------------------------------------------------------------

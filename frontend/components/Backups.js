@@ -55,7 +55,7 @@ export default function Backups() {
         {error && <p className="text-danger">{error}</p>}
         {data && !data.configured && (
           <p className="text-muted">
-            Backups are not set up on this server yet. Run <code>sudo ./deploy/setup.sh</code>.
+            Backups are not set up on this server yet. See README, Step 8 (Backups).
           </p>
         )}
 

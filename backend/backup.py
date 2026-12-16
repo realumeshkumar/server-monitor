@@ -208,7 +208,7 @@ async def start(email: str | None, on_done: Callable[[Job], Awaitable[None]]) ->
     if job.running or scheduled_job():
         raise RuntimeError("A backup is already running")
     if not configured():
-        raise RuntimeError("Backup is not set up yet: run deploy/setup.sh")
+        raise RuntimeError("Backup is not set up yet: see README, Step 8 (Backups)")
 
     job.reset("dashboard", email)
     job.running = True
