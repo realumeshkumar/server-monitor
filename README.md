@@ -279,6 +279,22 @@ reads its settings only from `/etc/server-monitor/backup.conf` (root owned).
 
 ## Restore
 
+### One command (easiest)
+
+On the new or test server (fresh Ubuntu/Debian, same version as the old one):
+
+    scp root@OLD_SERVER_IP:/opt/server-monitor/deploy/{easy-restore.sh,server-restore.sh} /root/
+    sudo bash /root/easy-restore.sh --test root@OLD_SERVER_IP
+
+It fetches the newest backup, restores it, and ends with a report of what works.
+Type `restore` once when it asks. `--test` stops cron and blocks outgoing mail, so
+a test machine does not run the old server's jobs or send emails. Leave it out for
+a real recovery. The Cloudflare Tunnel and the old firewall rules are never
+switched on by it. It runs in tmux: if SSH drops, `sudo tmux attach -t server-restore`.
+A backup already on the machine works too: `sudo bash easy-restore.sh --test /root/backup-....tar.gz`.
+
+### By hand
+
 On the new server (fresh Ubuntu/Debian, same version as the old one is easiest):
 
     tar -xzf backup-<host>-<date>-<type>.tar.gz restore.sh RESTORE.md
