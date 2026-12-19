@@ -33,6 +33,10 @@ while [[ $# -gt 0 ]]; do
 done
 [[ "$TYPE" == manual || "$TYPE" == daily ]] || { echo "ERROR --type must be manual or daily"; exit 2; }
 [[ $EUID -eq 0 ]] || { echo "ERROR Run as root"; exit 1; }
+# systemd starts root services without HOME (sudo sets it to /root). mysql reads
+# the root password from ~/.my.cnf, so without this the daily timer run could
+# not log in to MySQL while a manual run could.
+export HOME=/root
 
 # --- Load settings ---------------------------------------------------------
 [[ -f "$CONF" ]] || { echo "ERROR $CONF not found: run deploy/setup.sh"; exit 1; }
@@ -220,10 +224,11 @@ done
 step 3 "Databases"
 # ===========================================================================
 DB_LIST=()
+DB_OK=0
 MYSQL_OPTS=()
 [[ -n "$BACKUP_DB_CNF" && -f "$BACKUP_DB_CNF" ]] && MYSQL_OPTS=("--defaults-extra-file=$BACKUP_DB_CNF")
 if command -v mysql >/dev/null && command -v mysqldump >/dev/null; then
-  if mysql "${MYSQL_OPTS[@]}" -N -B -e 'SELECT 1' >/dev/null 2>&1; then
+  if mysql_err="$(mysql "${MYSQL_OPTS[@]}" -N -B -e 'SELECT 1' 2>&1 >/dev/null)"; then
     if [[ -n "$BACKUP_DATABASES" ]]; then
       IFS=',' read -ra DB_LIST <<< "$BACKUP_DATABASES"
     else
@@ -237,9 +242,16 @@ if command -v mysql >/dev/null && command -v mysqldump >/dev/null; then
       db="$(echo "$db" | xargs)"
       [[ -n "$db" ]] || continue
       echo "Dumping MySQL database $db"
-      nice -n 10 mysqldump "${MYSQL_OPTS[@]}" "${DUMP_OPTS[@]}" --databases "$db" \
-        | gzip -6 > "$SM/db/mysql-$db.sql.gz"
+      # One broken database must not stop the others, or the files after it.
+      if nice -n 10 mysqldump "${MYSQL_OPTS[@]}" "${DUMP_OPTS[@]}" --databases "$db" 2>"$SM/db/.err" \
+          | gzip -6 > "$SM/db/mysql-$db.sql.gz"; then
+        DB_OK=$((DB_OK + 1))
+      else
+        warn "MySQL database $db NOT backed up: $(tr '\n' ' ' < "$SM/db/.err" | cut -c1-300)"
+        rm -f "$SM/db/mysql-$db.sql.gz"
+      fi
     done
+    rm -f "$SM/db/.err"
     # Database users and their grants (not the system accounts).
     echo "Saving MySQL users and grants"
     {
@@ -257,7 +269,7 @@ if command -v mysql >/dev/null && command -v mysqldump >/dev/null; then
     } > "$SM/db/mysql-users.sql"
     mysql --version > "$SM/meta/mysql-version.txt" 2>&1 || true
   else
-    warn "MySQL/MariaDB is installed but root cannot log in. Set BACKUP_DB_CNF in $CONF. Databases NOT backed up"
+    warn "MySQL databases NOT backed up: cannot log in ($(echo "$mysql_err" | tr '\n' ' ' | cut -c1-200)). Put a login in /root/.my.cnf, or set BACKUP_DB_CNF in $CONF"
   fi
 fi
 if command -v pg_dumpall >/dev/null && systemctl is-active --quiet postgresql 2>/dev/null; then
@@ -265,7 +277,7 @@ if command -v pg_dumpall >/dev/null && systemctl is-active --quiet postgresql 2>
   runuser -u postgres -- pg_dumpall | gzip -6 > "$SM/db/postgres-all.sql.gz"
 fi
 (cd "$SM/db" && sha256sum -- * > ../meta/db.sha256 2>/dev/null) || true
-echo "Databases saved: ${#DB_LIST[@]}"
+echo "MySQL databases saved: $DB_OK of ${#DB_LIST[@]}"
 
 # ===========================================================================
 step 4 "Server settings and package list"
@@ -414,5 +426,7 @@ SHA-256: $sha"
     text+=$'\n\nWarnings:'
     for w in "${WARNINGS[@]}"; do text+=$'\n'"- $w"; done
   fi
-  send_notification "[$HOST] $TYPE backup ready" "$text"
+  subject="[$HOST] $TYPE backup ready"
+  (( ${#WARNINGS[@]} )) && subject+=" (with ${#WARNINGS[@]} warnings)"
+  send_notification "$subject" "$text"
 fi

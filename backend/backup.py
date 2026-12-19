@@ -29,8 +29,31 @@ NAME_RE = re.compile(r"^backup-[A-Za-z0-9._-]+\.tar\.gz$")
 TYPE_RE = re.compile(r"-(manual|daily|weekly)\.tar\.gz$")
 
 
+BACKUP_CONF = Path("/etc/server-monitor/backup.conf")
+
+
+def _conf_value(key: str) -> str:
+    """A value from backup.conf (KEY=value, maybe quoted). "" when not set."""
+    try:
+        lines = BACKUP_CONF.read_text().splitlines()
+    except OSError:
+        return ""
+    value = ""
+    for line in lines:
+        k, sep, v = line.strip().partition("=")
+        if sep and k == key:
+            value = v.strip()  # the last one wins, as when bash sources the file
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        value = value[1:-1]
+    return value
+
+
 def backup_dir() -> Path:
-    return Path(os.getenv("BACKUP_DIR", "/var/backups/server-monitor"))
+    # backup.conf is what the root backup script uses, so it wins: the dashboard
+    # then always looks where the backups really are. .env is only a fallback.
+    return Path(
+        _conf_value("BACKUP_DIR") or os.getenv("BACKUP_DIR") or "/var/backups/server-monitor"
+    )
 
 
 def script_path() -> str:

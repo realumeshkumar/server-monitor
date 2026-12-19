@@ -257,7 +257,13 @@ kept so a restore needs no Composer or internet. Change the list with
 indexes (rebuild them), Docker volumes, MongoDB.
 
 **Where:** `/var/backups/server-monitor`, readable only by root and the
-`server-monitor` group. Backups hold every password and customer record:
+`server-monitor` group. To use another folder, set it in one place,
+`/etc/server-monitor/backup.conf`:
+
+    echo 'BACKUP_DIR=/data/backups' | sudo tee -a /etc/server-monitor/backup.conf
+
+The backup script reads only that file, never `backend/.env`, and the dashboard
+reads `BACKUP_DIR` from it too (no restart needed). Backups hold every password and customer record:
 download them and keep a copy off the server.
 
 Test a backup by hand:

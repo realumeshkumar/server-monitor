@@ -69,7 +69,10 @@ say "Checking the archive"
 # ---------------------------------------------------------------------------
 if [[ -f "$ARCHIVE.sha256" ]]; then
   info "Checking SHA-256 (this reads the whole file)"
-  (cd "$(dirname "$ARCHIVE")" && sha256sum -c --status "$(basename "$ARCHIVE").sha256") \
+  # Compare the hash itself: the name inside .sha256 may differ after a download.
+  want_sum="$(awk '{print $1; exit}' "$ARCHIVE.sha256")"
+  have_sum="$(sha256sum "$ARCHIVE" | awk '{print $1}')"
+  [[ -n "$want_sum" && "$want_sum" == "$have_sum" ]] \
     || { echo "!! SHA-256 does not match: the file is damaged or was changed"; exit 1; }
   info "SHA-256 OK"
 else
@@ -86,14 +89,17 @@ grep -E '"(created|type)"' "$M/manifest.json" 2>/dev/null | sed 's/^ */   /' || 
 SAME_OS=1
 if [[ -f "$M/os-release" ]]; then
   # shellcheck source=/dev/null
-  old_os="$(. "$M/os-release"; echo "$ID $VERSION_ID")"
+  old_os="$(. "$M/os-release"; echo "${ID:-} ${VERSION_ID:-}")"
   # shellcheck source=/dev/null
-  new_os="$(. /etc/os-release; echo "$ID $VERSION_ID")"
+  new_os="$(. /etc/os-release; echo "${ID:-} ${VERSION_ID:-}")"
   if [[ "$old_os" != "$new_os" ]]; then
     SAME_OS=0
     echo "!! The backup is from $old_os, this server is $new_os."
     echo "   Package sources will not be copied, and some package names may differ."
-    (( DRY )) || ask "Continue anyway?" || exit 1
+    if (( ! DRY )) && ! ask "Continue anyway?"; then
+      echo "Stopped. (With --yes a different OS always stops; run without --yes to choose.)"
+      exit 1
+    fi
   else
     info "Same OS as the backup: $new_os"
   fi
@@ -122,7 +128,7 @@ if (( SAME_OS )); then
 else
   MANUAL+=("Add third-party package sources by hand: see etc/apt in $WORK/config/etc.tar")
 fi
-run apt-get update
+run apt-get update || MANUAL+=("apt-get update had errors (a third-party repo?): check /etc/apt/sources.list.d")
 mapfile -t PKGS < <(grep -v '^\s*$' "$M/apt-manual.txt" 2>/dev/null || true)
 info "${#PKGS[@]} packages to install"
 if (( ${#PKGS[@]} )); then
@@ -155,14 +161,25 @@ while IFS=: read -r name _ uid gid gecos home shell; do
   if id "$name" >/dev/null 2>&1; then
     info "$name exists"
   else
+    # Primary group by name. Keep the old id when it is free here; if another
+    # group already has it, take a new id (tar restores owners by name).
     gname="$(awk -F: -v g="$gid" '$3 == g {print $1; exit}' "$M/groups.txt")"
-    if ! getent group "$gid" >/dev/null; then
-      run groupadd -g "$gid" "${gname:-$name}"
+    gname="${gname:-$name}"
+    if ! getent group "$gname" >/dev/null; then
+      if getent group "$gid" >/dev/null; then run groupadd "$gname"; else run groupadd -g "$gid" "$gname"; fi
     fi
-    info "Creating user $name (uid $uid)"
-    run useradd -M -u "$uid" -g "$gid" -d "$home" -s "$shell" -c "$gecos" "$name"
+    # Same for the uid: a fresh cloud server often has its own user on 1000.
+    uid_opt=(-u "$uid")
+    if getent passwd "$uid" >/dev/null; then
+      uid_opt=()
+      MANUAL+=("User $name got a new uid (uid $uid belongs to $(getent passwd "$uid" | cut -d: -f1) here). Files are restored by name, so they are fine")
+    fi
+    info "Creating user $name"
+    run useradd -M "${uid_opt[@]}" -g "$gname" -d "$home" -s "$shell" -c "$gecos" "$name"
     hash="$(awk -F: -v u="$name" '$1 == u {print $2}' "$M/users.shadow" 2>/dev/null)"
-    [[ -n "$hash" ]] && run usermod -p "$hash" "$name"
+    if [[ -n "$hash" ]]; then
+      if (( DRY )); then info "[dry-run] set the old password of $name"; else usermod -p "$hash" "$name"; fi
+    fi
   fi
   # Same extra groups as before (sudo, www-data, adm, ...), when they exist here.
   # Missing groups (like server-monitor) are created, with the old id when it is free.
@@ -207,6 +224,21 @@ for member in etc/nginx etc/apache2 etc/php etc/mysql etc/letsencrypt etc/redis 
     run tar -xpf "$WORK/config/etc.tar" -C / "$member"
   fi
 done
+# Certificates the web server points to outside its own folder (like
+# /etc/ssl/...): without them `nginx -t` fails in the services step.
+mapfile -t CERTS < <(tar -xOf "$WORK/config/etc.tar" --wildcards 'etc/nginx/*' 'etc/apache2/*' 2>/dev/null \
+  | grep -hoP '^\s*(ssl_certificate(_key)?|ssl_trusted_certificate|SSLCertificate(Key|Chain)?File)\s+\K[^;\s]+' \
+  | tr -d "\"'" | grep '^/etc/' | sort -u || true)
+for cert in "${CERTS[@]}"; do
+  member="${cert#/}"
+  case "$member" in etc/nginx/*|etc/apache2/*|etc/letsencrypt/*) continue ;; esac
+  if tar -tf "$WORK/config/etc.tar" "$member" >/dev/null 2>&1; then
+    info "Restoring certificate $cert"
+    run tar -xpf "$WORK/config/etc.tar" -C / "$member"
+  else
+    MANUAL+=("Certificate $cert is used by the web server but is not in the backup")
+  fi
+done
 if tar -tf "$WORK/config/etc.tar" etc/cloudflared >/dev/null 2>&1; then
   echo "   Cloudflare Tunnel settings found. If the OLD server is still running, both"
   echo "   servers would get live traffic. Stop cloudflared on the old server first."
@@ -244,10 +276,7 @@ if (( ${#MYSQL_DUMPS[@]} )); then
     echo "!! root cannot log in to MySQL here. Install mysql-server or mariadb-server and retry with --only db,services"
     false
   fi
-  for dump in "${MYSQL_DUMPS[@]}"; do
-    info "Importing $(basename "$dump" .sql.gz | sed 's/^mysql-//')"
-    if (( DRY )); then info "[dry-run] zcat $dump | mysql"; else zcat "$dump" | mysql; fi
-  done
+  # Users and grants first, so views, triggers and routines find their DEFINER.
   if [[ -s "$WORK/db/mysql-users.sql" ]]; then
     info "Restoring database users and grants"
     if (( DRY )); then info "[dry-run] mysql --force < mysql-users.sql"; else
@@ -255,6 +284,10 @@ if (( ${#MYSQL_DUMPS[@]} )); then
       mysql -e 'FLUSH PRIVILEGES'
     fi
   fi
+  for dump in "${MYSQL_DUMPS[@]}"; do
+    info "Importing $(basename "$dump" .sql.gz | sed 's/^mysql-//')"
+    if (( DRY )); then info "[dry-run] zcat $dump | mysql"; else zcat "$dump" | mysql; fi
+  done
 fi
 if [[ -f "$WORK/db/postgres-all.sql.gz" ]]; then
   info "Importing PostgreSQL"
@@ -303,9 +336,16 @@ done
 for dump in /root/.pm2/dump.pm2 /home/*/.pm2/dump.pm2; do
   [[ -f "$dump" ]] || continue
   owner="$(stat -c %U "$dump")"
-  if command -v pm2 >/dev/null; then
+  [[ "$owner" != UNKNOWN ]] || { MANUAL+=("PM2 dump $dump: its owner does not exist here"); continue; }
+  # Node from nvm lives in the user's home; a login shell does not load it.
+  home="$(getent passwd "$owner" | cut -d: -f6)"
+  node_bin="$(ls -d "$home"/.nvm/versions/node/*/bin 2>/dev/null | sort -V | tail -1 || true)"
+  upath="${node_bin:+$node_bin:}/usr/local/bin:/usr/bin:/bin"
+  if runuser -u "$owner" -- env PATH="$upath" bash -c 'command -v pm2' >/dev/null 2>&1; then
     info "Starting PM2 apps of $owner"
-    run runuser -l "$owner" -c 'pm2 resurrect' || MANUAL+=("PM2 for $owner: pm2 resurrect")
+    run runuser -u "$owner" -- env HOME="$home" PATH="$upath" pm2 resurrect \
+      || MANUAL+=("PM2 for $owner: pm2 resurrect")
+    MANUAL+=("PM2 apps of $owner may need their Node app built first (see below), then: pm2 restart all")
     MANUAL+=("PM2 auto start at boot for $owner: run 'pm2 startup' as $owner and follow its hint")
   else
     MANUAL+=("PM2 is not installed: npm install -g pm2, then pm2 resurrect as $owner")
@@ -325,7 +365,7 @@ if [[ -f "$M/manifest.json" ]]; then
     while read -r pkg; do
       dir="$(dirname "$pkg")"
       [[ -d "$dir/node_modules" ]] || MANUAL+=("Node app $dir: cd $dir && npm ci && npm run build")
-    done < <(find "$root" -maxdepth 4 -name package.json -not -path '*/node_modules/*' 2>/dev/null)
+    done < <(find "$root" -maxdepth 4 -name package.json -not -path '*/node_modules/*' -not -path '*/.*' 2>/dev/null)
   done < <(python3 -c 'import json,sys; print("\n".join(json.load(open(sys.argv[1]))["paths"]))' "$M/manifest.json")
 fi
 
