@@ -249,8 +249,10 @@ is finished and checked before any old one is deleted.
 | `meta/` | Installed packages, versions, users and groups, enabled services, firewall rules, checksums |
 
 **Skipped:** `node_modules`, `.next`, Magento `var/cache`, `var/page_cache`,
-`var/session`, `generated/code`, `generated/metadata`, user caches. `vendor` is
-kept so a restore needs no Composer or internet. Change the list with
+`var/session`, `generated/code`, `generated/metadata`, user caches, and each
+user's `~/.nvm` (restore installs nvm, the same Node versions and the same global
+npm packages such as pm2 again, from `meta/nvm.txt`). `vendor` is kept so the
+sites need no `composer install`. Change the list with
 `BACKUP_EXCLUDE` in `/etc/server-monitor/backup.conf`.
 
 **Not backed up** (the backup lists a warning when they run): Elasticsearch/OpenSearch
@@ -285,8 +287,10 @@ On the new server (fresh Ubuntu/Debian, same version as the old one is easiest):
 
 Keep the `.sha256` file next to the archive: restore checks it first.
 
-Steps: packages > users > files > settings in `/etc` > databases > services
-(`--only db,services` runs just some of them). It saves the current `/etc` to
+Steps: packages > users > files > settings in `/etc` > tools > databases > services
+(`--only tools,services` runs just some of them). The tools step installs nvm,
+Node, global npm packages (pm2) and Composer the way the old server had them.
+Tools like git that came only as a dependency are installed from `meta/tools.txt`. It saves the current `/etc` to
 `/var/backups/pre-restore-etc-<time>.tar.gz` first and stops at the first error.
 
 Never applied automatically: `/etc/fstab`, netplan, hostname, `/etc/hosts`, SSH

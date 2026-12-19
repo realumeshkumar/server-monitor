@@ -10,7 +10,7 @@
 # Options:
 #   --dry-run        print the plan, change nothing
 #   --yes            do not ask questions (risky items stay skipped)
-#   --only LIST      comma list of: packages,users,files,config,db,services
+#   --only LIST      comma list of: packages,users,files,config,tools,db,services
 #
 # Never applied on its own: /etc/fstab, netplan, hostname, SSH host keys.
 # Asked first: cloudflared tunnel credentials, firewall rules.
@@ -19,7 +19,7 @@ set -Eeuo pipefail
 
 DRY=0
 YES=0
-ONLY="packages,users,files,config,db,services"
+ONLY="packages,users,files,config,tools,db,services"
 ARCHIVE=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -52,6 +52,31 @@ ask() {  # ask "question" -> 0 for yes
   local a
   read -r -p "   $1 [y/N] " a < /dev/tty || return 1
   [[ "$a" =~ ^[Yy] ]]
+}
+# Run bash code as a user, in their home. Extra arguments are $1, $2 ... in the code.
+as_user() {  # as_user <user> <home> <code> [args...]
+  local user="$1" home="$2" code="$3"
+  shift 3
+  if [[ "$user" == root ]]; then
+    env HOME="$home" NVM_DIR="$home/.nvm" bash -c "$code" _ "$@"
+  else
+    runuser -u "$user" -- env HOME="$home" NVM_DIR="$home/.nvm" bash -c "$code" _ "$@"
+  fi
+}
+as_nvm() {  # like as_user, with the user's nvm loaded
+  local user="$1" home="$2" code="$3"
+  shift 3
+  # shellcheck disable=SC2016
+  as_user "$user" "$home" '. "$NVM_DIR/nvm.sh" >/dev/null 2>&1 || { echo "   nvm not found in $NVM_DIR"; exit 3; }; '"$code" "$@"
+}
+install_composer() {  # install_composer <path>: official installer, checksum checked
+  local dest="$1" setup="$WORK/composer-setup.php" sig have
+  sig="$(curl -fsSL https://composer.github.io/installer.sig)" || return 1
+  curl -fsSL https://getcomposer.org/installer -o "$setup" || return 1
+  have="$(php -r 'echo hash_file("sha384", $argv[1]);' "$setup")" || return 1
+  [[ -n "$sig" && "$sig" == "$have" ]] || { echo "   Composer installer checksum does not match"; return 1; }
+  mkdir -p "$(dirname "$dest")"
+  php "$setup" --quiet --install-dir="$(dirname "$dest")" --filename="$(basename "$dest")"
 }
 on_error() {
   local rc=$?
@@ -129,7 +154,11 @@ else
   MANUAL+=("Add third-party package sources by hand: see etc/apt in $WORK/config/etc.tar")
 fi
 run apt-get update || MANUAL+=("apt-get update had errors (a third-party repo?): check /etc/apt/sources.list.d")
-mapfile -t PKGS < <(grep -v '^\s*$' "$M/apt-manual.txt" 2>/dev/null || true)
+# Manual packages, plus the packages that gave the tools the sites use (git, for
+# example, often comes only as a dependency), plus what nvm and Composer need.
+mapfile -t PKGS < <({ grep -v '^\s*$' "$M/apt-manual.txt" 2>/dev/null
+                      awk -F'\t' '$3 != "" && $3 != "-" {print $3}' "$M/tools.txt" 2>/dev/null
+                      printf '%s\n' curl ca-certificates git; } | sort -u || true)
 info "${#PKGS[@]} packages to install"
 if (( ${#PKGS[@]} )); then
   if (( DRY )); then
@@ -262,9 +291,116 @@ DONE+=(config)
 fi
 
 # ---------------------------------------------------------------------------
+if want tools; then
+CURRENT=tools
+say "Step 5: Node.js (nvm), Composer and other tools"
+# ---------------------------------------------------------------------------
+NVM_FALLBACK_VERSION="v0.40.3"
+NVM_LINES=()
+if [[ -s "$M/nvm.txt" ]]; then
+  mapfile -t NVM_LINES < "$M/nvm.txt"
+else
+  # Older backups have no nvm.txt: use the nvm folders the files step put back.
+  # Their npm and global packages are missing (node_modules was skipped).
+  for h in /root /home/*; do
+    [[ -d "$h/.nvm/versions/node" ]] || continue
+    u="$(stat -c %U "$h")"
+    a="$(head -1 "$h/.nvm/alias/default" 2>/dev/null || true)"
+    g=-
+    [[ -d "$h/.pm2" ]] && g=pm2
+    for vdir in "$h"/.nvm/versions/node/v*; do
+      [[ -d "$vdir" ]] && NVM_LINES+=("$u"$'\t'"$h"$'\t'-$'\t'"${a:--}"$'\t'"${vdir##*/}"$'\t'"$g")
+    done
+  done
+  (( ${#NVM_LINES[@]} )) && MANUAL+=("This backup is older than the nvm fix, so only pm2 was installed as a global npm package. Compare with 'npm ls -g' on the old server")
+fi
+if (( ${#NVM_LINES[@]} )) && ! command -v curl >/dev/null; then
+  MANUAL+=("curl is missing, so nvm cannot be installed: apt-get install curl, then --only tools,services")
+  NVM_LINES=()
+fi
+declare -A NVM_STATE=()
+for line in "${NVM_LINES[@]}"; do
+  IFS=$'\t' read -r u h nvm_ver alias_default ver globals <<< "$line"
+  [[ -n "$ver" ]] || continue
+  if ! id "$u" >/dev/null 2>&1; then
+    MANUAL+=("Node $ver for $u: the user does not exist here")
+    continue
+  fi
+  if [[ -z "${NVM_STATE[$u]:-}" ]]; then
+    NVM_STATE[$u]=ok
+    if [[ ! -s "$h/.nvm/nvm.sh" ]]; then
+      [[ "$nvm_ver" == v* ]] || nvm_ver="$(python3 -c 'import json,sys; print("v" + json.load(open(sys.argv[1]))["version"])' "$h/.nvm/package.json" 2>/dev/null || echo "$NVM_FALLBACK_VERSION")"
+      info "Installing nvm $nvm_ver for $u"
+      # shellcheck disable=SC2016
+      if ! run as_user "$u" "$h" 'mkdir -p "$NVM_DIR" && curl -fsSL "https://raw.githubusercontent.com/nvm-sh/nvm/$1/install.sh" | bash >/dev/null' "$nvm_ver"; then
+        MANUAL+=("nvm for $u did not install: https://github.com/nvm-sh/nvm#installing-and-updating, then --only tools,services")
+        NVM_STATE[$u]=failed
+      fi
+    fi
+  fi
+  [[ "${NVM_STATE[$u]}" == ok ]] || continue
+  vdir="$h/.nvm/versions/node/$ver"
+  if [[ -d "$vdir" && ! -f "$vdir/lib/node_modules/npm/package.json" ]]; then
+    info "Node $ver of $u has no npm (from an older backup): installing it again"
+    run rm -rf -- "$vdir"
+  fi
+  info "Node $ver for $u"
+  # shellcheck disable=SC2016
+  if ! run as_nvm "$u" "$h" 'nvm install "$1" >/dev/null' "$ver"; then
+    MANUAL+=("Node $ver for $u did not install: nvm install $ver")
+    continue
+  fi
+  if [[ "$globals" != - ]]; then
+    info "  global npm packages: $globals"
+    read -ra gl <<< "$globals"
+    # shellcheck disable=SC2016
+    run as_nvm "$u" "$h" 'nvm use --silent "$1" && shift && npm install -g --no-fund --no-audit "$@" >/dev/null' "$ver" "${gl[@]}" \
+      || MANUAL+=("Global npm packages for $u (Node $ver): npm install -g $globals")
+  fi
+  if [[ "$alias_default" != - ]]; then
+    # shellcheck disable=SC2016
+    run as_nvm "$u" "$h" 'nvm alias default "$1" >/dev/null' "$alias_default" \
+      || MANUAL+=("nvm default for $u: nvm alias default $alias_default")
+  fi
+done
+
+# Composer: from tools.txt, or (older backups) from versions.txt.
+composer_path=""
+if [[ -s "$M/tools.txt" ]]; then
+  composer_path="$(awk -F'\t' '$1 == "composer" {print $2; exit}' "$M/tools.txt")"
+elif grep -q '^## composer' "$M/versions.txt" 2>/dev/null; then
+  composer_path=/usr/local/bin/composer
+fi
+if [[ -n "$composer_path" ]] && ! command -v composer >/dev/null && [[ ! -x "$composer_path" ]]; then
+  if ! command -v php >/dev/null; then
+    MANUAL+=("Composer needs PHP: install php-cli, then run again with --only tools")
+  elif (( DRY )); then
+    info "[dry-run] install Composer to $composer_path"
+  else
+    info "Installing Composer to $composer_path"
+    install_composer "$composer_path" || MANUAL+=("Composer did not install: https://getcomposer.org/download/")
+  fi
+fi
+
+# Every other tool the old server had: still missing here?
+if [[ -s "$M/tools.txt" ]]; then
+  while IFS=$'\t' read -r t p pkg; do
+    case "$t" in node|npm|pm2|yarn|pnpm|composer) continue ;; esac
+    if command -v "$t" >/dev/null || [[ -x "$p" ]]; then continue; fi
+    if [[ "$pkg" != - ]]; then
+      MANUAL+=("$t is missing: apt-get install $pkg")
+    else
+      MANUAL+=("$t was at $p on the old server and did not come from a package: install it by hand")
+    fi
+  done < "$M/tools.txt"
+fi
+DONE+=(tools)
+fi
+
+# ---------------------------------------------------------------------------
 if want db; then
 CURRENT=db
-say "Step 5: Databases"
+say "Step 6: Databases"
 # ---------------------------------------------------------------------------
 shopt -s nullglob
 MYSQL_DUMPS=("$WORK"/db/mysql-*.sql.gz)
@@ -304,7 +440,7 @@ fi
 # ---------------------------------------------------------------------------
 if want services; then
 CURRENT=services
-say "Step 6: Services"
+say "Step 7: Services"
 # ---------------------------------------------------------------------------
 run systemctl daemon-reload
 while read -r unit; do
@@ -339,7 +475,12 @@ for dump in /root/.pm2/dump.pm2 /home/*/.pm2/dump.pm2; do
   [[ "$owner" != UNKNOWN ]] || { MANUAL+=("PM2 dump $dump: its owner does not exist here"); continue; }
   # Node from nvm lives in the user's home; a login shell does not load it.
   home="$(getent passwd "$owner" | cut -d: -f6)"
-  node_bin="$(ls -d "$home"/.nvm/versions/node/*/bin 2>/dev/null | sort -V | tail -1 || true)"
+  node_bin=""
+  if [[ -s "$home/.nvm/nvm.sh" ]]; then
+    node_bin="$(as_nvm "$owner" "$home" 'nvm which default' 2>/dev/null || true)"
+    node_bin="${node_bin%/node}"
+  fi
+  [[ -d "$node_bin" ]] || node_bin="$(ls -d "$home"/.nvm/versions/node/*/bin 2>/dev/null | sort -V | tail -1 || true)"
   upath="${node_bin:+$node_bin:}/usr/local/bin:/usr/bin:/bin"
   if runuser -u "$owner" -- env PATH="$upath" bash -c 'command -v pm2' >/dev/null 2>&1; then
     info "Starting PM2 apps of $owner"

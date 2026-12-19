@@ -298,8 +298,53 @@ if command -v npm >/dev/null; then
 for n in (json.load(sys.stdin).get("dependencies") or {}):
     if n not in ("npm", "corepack"): print(n)' > "$M/npm-global.txt" 2>/dev/null || true
 fi
+# Tools the sites use: where each one was and which package gave it. Some come
+# only as a dependency (git on a cloud image) and are not in apt-manual.txt, and
+# some were copied by hand (composer). Restore installs them from this list.
+: > "$M/tools.txt"
+for t in git composer php node npm pm2 yarn pnpm wp drush certbot rsync curl wget unzip zip jq \
+         mysql psql redis-cli nginx apache2 supervisorctl python3 pip3; do
+  p="$(command -v "$t" 2>/dev/null)" || continue
+  owner_pkg="$(dpkg-query -S "$p" 2>/dev/null || dpkg-query -S "$(readlink -f "$p")" 2>/dev/null || true)"
+  owner_pkg="$(sed -n '1{s/:.*//;s/,.*//;p}' <<< "$owner_pkg")"
+  printf '%s\t%s\t%s\n' "$t" "$p" "${owner_pkg:--}" >> "$M/tools.txt"
+done
+# Node from nvm lives in each user's ~/.nvm. Its npm and global packages (pm2,
+# yarn ...) sit in node_modules, which backups skip, so ~/.nvm is left out and
+# restore installs nvm, the same Node versions and the same packages again.
+# One line per Node version: user, home, nvm version, default alias, node, globals.
+: > "$M/nvm.txt"
+for h in /root /home/*; do
+  [[ -s "$h/.nvm/nvm.sh" && -d "$h/.nvm/versions/node" ]] || continue
+  u="$(stat -c %U "$h")"
+  nvm_ver="$(python3 -c 'import json,sys; print("v" + json.load(open(sys.argv[1]))["version"])' \
+             "$h/.nvm/package.json" 2>/dev/null || echo -)"
+  alias_default="$(head -1 "$h/.nvm/alias/default" 2>/dev/null || true)"
+  for vdir in "$h"/.nvm/versions/node/v*; do
+    [[ -d "$vdir" ]] || continue
+    globals="$(python3 - "$vdir/lib/node_modules" <<'PY' 2>/dev/null || true
+import json, os, sys
+root = sys.argv[1]
+names = []
+for n in sorted(os.listdir(root)):
+    subs = [n + "/" + s for s in sorted(os.listdir(os.path.join(root, n)))] if n.startswith("@") else [n]
+    for s in subs:
+        if s in ("npm", "corepack"):
+            continue
+        try:
+            names.append(s + "@" + json.load(open(os.path.join(root, s, "package.json")))["version"])
+        except Exception:
+            names.append(s)
+print(" ".join(names))
+PY
+)"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$u" "$h" "$nvm_ver" "${alias_default:--}" "${vdir##*/}" "${globals:--}" \
+      >> "$M/nvm.txt"
+  done
+done
+[[ -s "$M/nvm.txt" ]] && echo "Node from nvm: $(cut -f1,5 "$M/nvm.txt" | tr '\t\n' ' ,')"
 {
-  for c in "nginx -v" "apache2 -v" "php -v" "node -v" "npm -v" "composer --version" "mysql --version" "psql --version" "redis-server --version"; do
+  for c in "nginx -v" "apache2 -v" "php -v" "node -v" "npm -v" "composer --version" "git --version" "mysql --version" "psql --version" "redis-server --version"; do
     command -v "${c%% *}" >/dev/null && { echo "## $c"; $c 2>&1 | head -2; }
   done
 } > "$M/versions.txt" || true
@@ -345,7 +390,8 @@ PY
 step 5 "Pack files"
 # ===========================================================================
 EXCLUDES=(--exclude="${BACKUP_DIR#/}" --exclude='home/*/.cache' --exclude='root/.cache'
-          --exclude='*/.npm/_cacache' --exclude='*/.composer/cache' --exclude='*/.cache/composer')
+          --exclude='*/.npm/_cacache' --exclude='*/.composer/cache' --exclude='*/.cache/composer'
+          --exclude='root/.nvm' --exclude='home/*/.nvm')   # reinstalled from meta/nvm.txt
 IFS=',' read -ra ex <<< "$BACKUP_EXCLUDE"
 for e in "${ex[@]}"; do
   e="$(echo "$e" | xargs)"
