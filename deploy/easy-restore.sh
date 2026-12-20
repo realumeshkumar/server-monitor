@@ -4,6 +4,7 @@
 #   sudo bash easy-restore.sh --test root@OLD_SERVER_IP      # test VM: fetch the newest backup and restore it
 #   sudo bash easy-restore.sh root@OLD_SERVER_IP             # real recovery onto a new server
 #   sudo bash easy-restore.sh --test /root/backup-....tar.gz  # a backup that is already here
+#   sudo bash easy-restore.sh --test --dir /data/backups root@OLD_SERVER_IP   # backups in another folder
 #
 # It does, in order:
 #   1. gets the newest backup from the old server over SSH (resumes if cut off)
@@ -21,15 +22,18 @@ set -Eeuo pipefail
 TEST=0
 SOURCE=""
 REMOTE_DIR=""
-for arg in "$@"; do
-  case "$arg" in
-    --test) TEST=1 ;;
-    --dir=*) REMOTE_DIR="${arg#--dir=}" ;;
-    -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
-    -*) echo "Unknown option: $arg"; exit 2 ;;
-    *) SOURCE="$arg" ;;
+ARGS=("$@")
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --test) TEST=1; shift ;;
+    --dir=*) REMOTE_DIR="${1#--dir=}"; shift ;;
+    --dir) REMOTE_DIR="${2:-}"; shift 2 ;;
+    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+    -*) echo "Unknown option: $1"; exit 2 ;;
+    *) SOURCE="$1"; shift ;;
   esac
 done
+set -- "${ARGS[@]}"
 [[ -n "$SOURCE" ]] || { echo "Usage: sudo bash $0 [--test] root@OLD_SERVER_IP | backup.tar.gz"; exit 2; }
 [[ $EUID -eq 0 ]] || { echo "Run as root: sudo bash $0 $*"; exit 1; }
 
@@ -72,18 +76,29 @@ else
   REMOTE="$SOURCE"
   echo "   Connecting to $REMOTE (it may ask for its password)"
   if [[ -z "$REMOTE_DIR" ]]; then
-    REMOTE_DIR="$(ssh "$REMOTE" "grep -h '^BACKUP_DIR=' /etc/server-monitor/backup.conf 2>/dev/null | tail -1 | cut -d= -f2- | tr -d \"\\\"'\"" || true)"
+    # Read backup.conf the way server-backup does (it is a shell file), so
+    # 'export', spaces, quotes and comments after the value all work.
+    REMOTE_DIR="$(ssh "$REMOTE" bash -s <<'EOS' || true
+. /etc/server-monitor/backup.conf >/dev/null 2>&1
+echo "${BACKUP_DIR:-}"
+EOS
+)"
     REMOTE_DIR="${REMOTE_DIR:-/var/backups/server-monitor}"
   fi
+  REMOTE_DIR="${REMOTE_DIR%/}"
+  echo "   Backup folder on the server: $REMOTE_DIR"
   NAME="$(ssh "$REMOTE" "ls -1t '$REMOTE_DIR'/backup-*.tar.gz 2>/dev/null | head -1" | xargs -r basename || true)"
-  [[ -n "$NAME" ]] || { echo "   No backup found in $REMOTE:$REMOTE_DIR (use --dir=/path if it is elsewhere)"; exit 1; }
+  [[ -n "$NAME" ]] || { echo "   No backup-*.tar.gz in $REMOTE:$REMOTE_DIR"; echo "   If it is in another folder: --dir /that/folder"; exit 1; }
   echo "   Newest backup: $NAME"
   ARCHIVE="$HERE/$NAME"
   if ssh "$REMOTE" 'command -v rsync' >/dev/null 2>&1 && { command -v rsync >/dev/null || apt-get install -y -qq rsync >/dev/null 2>&1; }; then
-    rsync -e ssh --partial --info=progress2 "$REMOTE:$REMOTE_DIR/$NAME" "$REMOTE:$REMOTE_DIR/$NAME.sha256" "$HERE/"
+    rsync -e ssh --partial --info=progress2 "$REMOTE:$REMOTE_DIR/$NAME" "$HERE/"
   else
-    scp "$REMOTE:$REMOTE_DIR/$NAME" "$REMOTE:$REMOTE_DIR/$NAME.sha256" "$HERE/"
+    scp "$REMOTE:$REMOTE_DIR/$NAME" "$HERE/"
   fi
+  # The checksum file is optional: restore only skips the check without it.
+  scp -q "$REMOTE:$REMOTE_DIR/$NAME.sha256" "$HERE/" 2>/dev/null \
+    || echo "   No $NAME.sha256 next to it on the server: the checksum check is skipped"
 fi
 [[ -f "$ARCHIVE" ]] || { echo "   Backup file not found: $ARCHIVE"; exit 1; }
 

@@ -292,6 +292,8 @@ a test machine does not run the old server's jobs or send emails. Leave it out f
 a real recovery. The Cloudflare Tunnel and the old firewall rules are never
 switched on by it. It runs in tmux: if SSH drops, `sudo tmux attach -t server-restore`.
 A backup already on the machine works too: `sudo bash easy-restore.sh --test /root/backup-....tar.gz`.
+It finds the backup folder from `BACKUP_DIR` in the old server's `backup.conf`. For a
+backup kept in another folder, add `--dir /that/folder`.
 
 ### By hand
 
